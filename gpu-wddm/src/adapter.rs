@@ -2922,7 +2922,14 @@ impl Adapter {
                 } else {
                     None
                 };
-                let allocation = Arc::try_new(Allocation::new(resource_id, submit_3d, (*alloc_blob, layout))?)?;
+                let allocation = (|| -> Result<Arc<Allocation>, NtStatus> {
+                    Ok(Arc::try_new(Allocation::new(resource_id, submit_3d, (*alloc_blob, layout))?)?)
+                })().inspect_err(|_| {
+                    // Nothing on the host knows the id of one without memory yet
+                    if { alloc_blob.mem }.is_empty() {
+                        chan.free_resource_id(resource_id);
+                    }
+                })?;
                 //debug!("{}: allocated blob: {:?}", function!(), allocation);
 
                 alloc_info.PreferredSegment.set_SegmentId0(MemorySegment::BlobHost3D as _);
@@ -3022,6 +3029,7 @@ impl Adapter {
         };
 
         if !alloc.has_host_resource() {
+            chan.free_resource_id(id);
             return;
         }
 
