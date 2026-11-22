@@ -1030,6 +1030,9 @@ enum CapsetVersionInfo {
         version_minor: u32,
         version_patchlevel: u32,
     },
+    Neptune {
+        version: u32,
+    },
 }
 
 impl fmt::Display for CapsetVersionInfo {
@@ -1058,6 +1061,7 @@ impl fmt::Display for CapsetVersionInfo {
                 version_minor,
                 version_patchlevel
             } => write!(f, "Drm/v{}-wire{}-kernel{}.{}.{}", version, wire_format_version, version_major, version_minor, version_patchlevel),
+            CapsetVersionInfo::Neptune { version } => write!(f, "Neptune/v{}", version),
         }
     }
 }
@@ -1386,6 +1390,7 @@ impl fmt::Display for AdapterStringFormatter {
         write_flag!(CapsetId::Venus);
         write_flag!(CapsetId::CrossDomain);
         write_flag!(CapsetId::Drm, self.1);
+        write_flag!(CapsetId::Neptune);
 
         // shut up rustc
         let _ = first;
@@ -1421,6 +1426,7 @@ impl fmt::Display for BiosStringFormatter {
         write_flag!(CapsetId::Venus);
         write_flag!(CapsetId::CrossDomain);
         write_flag!(CapsetId::Drm);
+        write_flag!(CapsetId::Neptune);
 
         // shut up rustc
         let _ = first;
@@ -1709,6 +1715,11 @@ impl Adapter {
                                 error!("{}: failed to parse VirglRendererCapsetDrm: {:?}", function!(), e);
                                 CapsetVersionInfo::None
                             },
+                        }
+                    },
+                    CapsetId::Neptune => {
+                        CapsetVersionInfo::Neptune {
+                            version: capset_info.version,
                         }
                     },
                 };

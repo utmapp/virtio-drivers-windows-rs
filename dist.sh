@@ -39,7 +39,7 @@ fi
 
 mkdir -p $MESA
 
-cbindgen --config $DIR/gpu-wddm/cbindgen.toml $DIR/gpu-wddm/src/uapi.rs | grep -v 'SHADOW_VIRGL' | grep -v 'MAP_APERTURE' > $MESA/virtio_wddm_uapi.h 2>/dev/null
+cbindgen --config $DIR/gpu-wddm/cbindgen.toml $DIR/gpu-wddm/src/uapi.rs | grep -v 'SHADOW_VIRGL' | grep -v 'MAP_APERTURE' | grep -v '_NEPTUNE' > $MESA/virtio_wddm_uapi.h 2>/dev/null
 
 if [ "$1" != "--no-force-rebuild" ]; then
   touch $DIR/gpu-wddm/build.rs
