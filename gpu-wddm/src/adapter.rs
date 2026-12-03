@@ -456,14 +456,24 @@ impl BarMapping {
     }
 }
 
+/// A flip as the kernel asked for it, which is also how its vsync is reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanoutFlip {
+    /// From DxgkDdiSetVidPnSourceAddress: a CRTC_VSYNC with the primary's address.
+    Address(u64),
+    /// From DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3: a
+    /// CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2 with the plane's PresentId.
+    Plane { layer: u32, present_id: u64 },
+}
+
 #[derive(Debug)]
 pub enum Interrupt {
     // TODO: can we batch DmaCompleted and DmaFaulted?
     DmaCompleted(Engine, u32),
     DmaPreempted(Engine, u32, u32),
     DmaFaulted(Engine, u32),
-    VSync([Option<PHYSICAL_ADDRESS>; 16]),
-    VSyncCompleted(u64, u32),
+    VSync([Option<ScanoutFlip>; 16]),
+    VSyncCompleted(ScanoutFlip, u32),
     MonitoredFenceSignaled(Engine),
     SuspendContextCompleted(HANDLE, u64),
 }
@@ -593,6 +603,46 @@ impl DxgkInterface {
             interrupt: Interrupt,
         }
 
+        // A flip is reported the way it was made: dxgkrnl completes a flip
+        // from SetVidPnSourceAddress by its address, and one from
+        // SetVidPnSourceAddressWithMultiPlaneOverlay3 by its plane's PresentId.
+        // CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY3 is the hardware flip queue's,
+        // which this adapter does not offer.
+        fn notify_vsync(interface: &DxgkInterface, target: u32, flip: ScanoutFlip) {
+            let mut interrupt: DXGKARGCB_NOTIFY_INTERRUPT_DATA = unsafe { zeroed() };
+
+            match flip {
+                ScanoutFlip::Address(addr) => {
+                    interrupt.InterruptType = DXGK_INTERRUPT_TYPE::DXGK_INTERRUPT_CRTC_VSYNC;
+
+                    let vsync = unsafe { interrupt.__bindgen_anon_1.CrtcVsync.as_mut() };
+                    vsync.VidPnTargetId = target;
+                    vsync.PhysicalAddress = PHYSICAL_ADDRESS { QuadPart: addr as _ };
+
+                    interface.notify_interrupt(interrupt);
+                },
+                ScanoutFlip::Plane { layer, present_id } => {
+                    let mut info: DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 = unsafe { zeroed() };
+                    info.LayerIndex = layer;
+                    info.PresentId = present_id;
+
+                    let (counter, frequency) = ke_query_performance_counter();
+
+                    interrupt.InterruptType = DXGK_INTERRUPT_TYPE::DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2;
+
+                    let vsync = unsafe { interrupt.__bindgen_anon_1.CrtcVsyncWithMultiPlaneOverlay2.as_mut() };
+                    vsync.VidPnTargetId = target;
+                    vsync.MultiPlaneOverlayVsyncInfoCount = 1;
+                    vsync.pMultiPlaneOverlayVsyncInfo = &mut info;
+                    // The same clock DxgkDdiCalibrateGpuClock reports
+                    vsync.GpuFrequency = frequency as _;
+                    vsync.GpuClockCounter = counter as _;
+
+                    interface.notify_interrupt(interrupt);
+                },
+            }
+        }
+
         extern "C" fn synchronize_routine(context: PVOID) -> BOOLEAN {
             let context = unsafe {
                 transmute::<_, &NotifyContext>(context)
@@ -664,39 +714,23 @@ impl DxgkInterface {
                     context.interface.queue_dpc();
                     true as _
                 },
-                Interrupt::VSync(addrs) => {
+                Interrupt::VSync(flips) => {
                     //warn!("{}: vsync-many: {:?}", function!(), ke_query_performance_counter());
 
-                    for (i, addr) in addrs.iter().enumerate() {
-                        let Some(addr) = addr else {
+                    for (i, flip) in flips.iter().enumerate() {
+                        let Some(flip) = flip else {
                             continue;
                         };
 
-                        //trace!("{}: vsync {} for addr {:x}", function!(), i, unsafe { addr.QuadPart as u64 });
-
-                        let mut interrupt: DXGKARGCB_NOTIFY_INTERRUPT_DATA = unsafe { zeroed() };
-                        interrupt.InterruptType = DXGK_INTERRUPT_TYPE::DXGK_INTERRUPT_CRTC_VSYNC;
-
-                        let vsync = unsafe { interrupt.__bindgen_anon_1.CrtcVsync.as_mut() };
-                        vsync.VidPnTargetId = i as u32;
-                        vsync.PhysicalAddress = *addr;
-
-                        context.interface.notify_interrupt(interrupt);
+                        notify_vsync(context.interface, i as u32, *flip);
                     }
                     context.interface.queue_dpc();
                     true as _
                 },
 
-                Interrupt::VSyncCompleted(addr, scanout) => {
+                Interrupt::VSyncCompleted(flip, scanout) => {
                     //warn!("{}: vsync-single: {:?}", function!(), ke_query_performance_counter());
-                    let mut interrupt: DXGKARGCB_NOTIFY_INTERRUPT_DATA = unsafe { zeroed() };
-                    interrupt.InterruptType = DXGK_INTERRUPT_TYPE::DXGK_INTERRUPT_CRTC_VSYNC;
-
-                    let vsync = unsafe { interrupt.__bindgen_anon_1.CrtcVsync.as_mut() };
-                    vsync.VidPnTargetId = scanout;
-                    vsync.PhysicalAddress = PHYSICAL_ADDRESS { QuadPart: addr as _ };
-
-                    context.interface.notify_interrupt(interrupt);
+                    notify_vsync(context.interface, scanout, flip);
 
                     context.interface.queue_dpc();
                     true as _
@@ -1750,7 +1784,6 @@ impl Adapter {
         let display_modes = chan.get_display_info()?;
 
         let mut flipq = [const { None }; 16];
-        let addrs = [const { AtomicU64::new(0) }; 16];
         let vsync_enabled = AtomicBool::new(false);
         //let addrs = [const { (AtomicU64::new(0), AtomicPtr::new(null_mut())) }; 16];
 
@@ -1801,7 +1834,7 @@ impl Adapter {
 
         if cfg!(feature = "display") {
             let flip_timer = FlipTimer::try_new(FlipTimerContext {
-                addrs,
+                shown: [const { wdk::spin::SpinMutex::new(ScanoutFlip::Address(0)) }; 16],
                 num_scanouts,
                 flipq,
                 current: [const { AtomicWeak::none() }; 16],
@@ -3360,13 +3393,13 @@ impl Adapter {
         }
     }
 
-    pub fn queue_scanout(&self, source: D3DDDI_VIDEO_PRESENT_SOURCE_ID, alloc: &Arc<Allocation>, addr: u64) -> Result<(), NtStatus> {
+    pub fn queue_scanout(&self, source: D3DDDI_VIDEO_PRESENT_SOURCE_ID, alloc: &Arc<Allocation>, flip: ScanoutFlip) -> Result<(), NtStatus> {
         trace!("{}", function!());
         let state = check_state!(self)?;
         let targets = self.targets_for_source(source)?;
 
         for &scanout in targets {
-            if let Some((dropped_addr, dropped_alloc)) = state.outputs[scanout as usize].as_ref().unwrap().flipq.force_push((alloc.clone(), addr)) {
+            if let Some((_dropped_flip, dropped_alloc)) = state.outputs[scanout as usize].as_ref().unwrap().flipq.force_push((alloc.clone(), flip)) {
                 trace!("{}: dropped scanout: {:?}", function!(), dropped_alloc);
             }
         }

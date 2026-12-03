@@ -10,7 +10,6 @@ use core::{
     },
     sync::atomic::{
         AtomicI64,
-        AtomicU64,
         AtomicPtr,
         AtomicBool,
         Ordering,
@@ -1023,9 +1022,9 @@ impl MonitorMode {
 const FPS: u8 = 60;
 
 pub struct FlipTimerContext {
-    pub addrs: [AtomicU64; 16],
-    //pub addrs: [(AtomicU64, AtomicPtr<Allocation>); 16],
-    pub flipq: [Option<Arc<ArrayQueue<(Arc<Allocation>, u64)>>>; 16],
+    // The flip each scanout shows, which a vsync without a new flip repeats
+    pub shown: [SpinMutex<ScanoutFlip>; 16],
+    pub flipq: [Option<Arc<ArrayQueue<(Arc<Allocation>, ScanoutFlip)>>>; 16],
     pub current: [AtomicWeak<Allocation>; 16],
     pub num_scanouts: u8,
     pub vsync_enabled: AtomicBool,
@@ -1049,13 +1048,13 @@ impl FlipTimerContext {
                 continue;
             };
 
-            let Some((alloc, addr)) = q.pop() else {
+            let Some((alloc, flip)) = q.pop() else {
                 if !self.chan.flips_pending(i as _) {
-                    let addr = self.addrs[i].load(Ordering::Acquire);
+                    let flip = *self.shown[i].lock();
 
                     if let Some(alloc) = self.current[i].load(Ordering::Acquire).as_ref().and_then(Weak::upgrade) && alloc.take_dirty() {
                         if let Some(res_id) = alloc.id() && let Some(rect) = alloc.rect() {
-                            if let Err(e) = self.chan.resource_flush_and_vsync(res_id, rect, i as _, addr) {
+                            if let Err(e) = self.chan.resource_flush_and_vsync(res_id, rect, i as _, flip) {
                                 error!("{}: failed to flush resource: {:?}", function!(), e);
                                 // Try again on the next tick rather than lose the write
                                 alloc.mark_dirty();
@@ -1067,24 +1066,24 @@ impl FlipTimerContext {
                             error!("{}: unflushable resource: id {:?}, rect {:?}", function!(), alloc.id(), alloc.rect());
                         }
                     }
-                    scanouts[i] = Some(PHYSICAL_ADDRESS { QuadPart: self.addrs[i].load(Ordering::Acquire) as _ });
+                    scanouts[i] = Some(flip);
                 }
                 continue;
             };
 
-            self.addrs[i].store(addr, Ordering::Release);
+            *self.shown[i].lock() = flip;
             // The flip shows whatever was written to it so far
             alloc.take_dirty();
             self.current[i].swap(Some(Arc::downgrade(&alloc)), Ordering::Release);
 
             trace!("{}: alloc id {:?}: strong: {}, weak: {}", function!(), alloc.id(), Arc::strong_count(&alloc), Arc::weak_count(&alloc));
-            trace!("{}: scanout {}: vsync {:x} for alloc {:?}", function!(), i, addr, alloc.id());
+            trace!("{}: scanout {}: vsync {:?} for alloc {:?}", function!(), i, flip, alloc.id());
 
-            let _ = VidPnOutput::scanout(i as _, &self.chan, &alloc, addr);
+            let _ = VidPnOutput::scanout(i as _, &self.chan, &alloc, flip);
             scanout_sent = true;
         }
 
-        if scanouts.iter().any(|addr| addr.is_some()) && self.vsync_enabled.load(Ordering::SeqCst) {
+        if scanouts.iter().any(|flip| flip.is_some()) && self.vsync_enabled.load(Ordering::SeqCst) {
             let _ = self.chan.dxgk_interface().notify_interrupt_synchronized(Interrupt::VSync(scanouts)).inspect_err(|e|
                 error!("{}: failed to notify about vsync: {:?}", function!(), e)
             );
@@ -1556,7 +1555,7 @@ pub struct VidPnOutput {
     pub edid: Box<gpu::Edid>,
     pub current_mode: Option<usize>,
     pub modes: Vec<MonitorMode>,
-    pub flipq: Arc<ArrayQueue<(Arc<Allocation>, u64)>>,
+    pub flipq: Arc<ArrayQueue<(Arc<Allocation>, ScanoutFlip)>>,
     // TODO: FAST_MUTEX
     pub cursor: mutex::SpinMutex<Option<Cursor>>,
     // pub framebuffer: Option<(NonZero<u32>, Box<[u8]>)>, // res_id, buf
@@ -1689,7 +1688,7 @@ impl VidPnOutput {
         cursor.as_ref().unwrap().transfer_and_update_async(chan, &self.async_cursor_transfer, scanout)
     }
 
-    pub fn scanout(scanout: u32, chan: &GpuChannel, alloc: &Allocation, addr: u64) -> Result<(), NtStatus> {
+    pub fn scanout(scanout: u32, chan: &GpuChannel, alloc: &Allocation, flip: ScanoutFlip) -> Result<(), NtStatus> {
         let res_id = alloc.id().ok_or(STATUS::PENDING).inspect_err(|e|
             error!("{}: allocation {:?} was not created yet", function!(), alloc)
         )?;
@@ -1735,7 +1734,7 @@ impl VidPnOutput {
 
         // TODO: it should be enough to flush each resource once, but it only
         // matters when monitors are duplicated which isn't a common use case
-        chan.resource_flush_and_vsync(res_id, rect, scanout, addr)
+        chan.resource_flush_and_vsync(res_id, rect, scanout, flip)
     }
 }
 

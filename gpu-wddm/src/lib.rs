@@ -64,7 +64,7 @@ mod process;
 pub const VIRTIO_GPU_INVALID_TAG: u64 = 0xDEAD_DEAD_DEAD_DEAD;
 
 use crate::uapi::{Tagged, TaggedExt, CreateAllocation, CreateResource, Allocate3d, Pointer64, ContextInit, ESCAPE_CONTEXT_INIT_TAG, CapsetId};
-use crate::adapter::{Adapter, NtStatus, Engine};
+use crate::adapter::{Adapter, NtStatus, Engine, ScanoutFlip};
 use crate::device::{Device, Context, HwQueue};
 use crate::allocation::Allocation;
 use crate::command::{Command, CommandDmaPrivate};
@@ -259,7 +259,11 @@ pub unsafe extern "C" fn driver_entry(
 
     // WDDM2.1
     //initial_data.DxgkDdiCheckMultiPlaneOverlaySupport3 = Some(check_multiplane_overlay_support3);
-    //initial_data.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3 = Some(set_vidpn_source_address_with_multiplane_overlay3);
+    // Once this is set, dxgkrnl flips the primary through it rather than
+    // DxgkDdiSetVidPnSourceAddress (which it keeps for mode changes); and it
+    // calls it without a NULL check (DisableMPOPlanes after a mode change),
+    // whatever the adapter reports about overlays.
+    initial_data.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3 = Some(set_vidpn_source_address_with_multiplane_overlay3);
     //initial_data.DxgkDdiPostMultiPlaneOverlayPresent = Some(post_multi_plane_overlay_present);
     initial_data.DxgkDdiValidateUpdateAllocationProperty = Some(validate_update_allocation_property);
     initial_data.DxgkDdiControlModeBehavior = Some(control_mode_behaviour);
@@ -1495,7 +1499,7 @@ unsafe extern "C" fn set_vidpn_source_address(adapter: HANDLE, set_vidpn_source_
 
     //warn!("{}: queue scanout {}: alloc id {:?} / phys {}:{}, strong: {}, weak: {}", function!(), source, alloc.id(), seg, addr, Arc::strong_count(&alloc), Arc::weak_count(&alloc));
 
-    match gpu.queue_scanout(source, &alloc, addr) {
+    match gpu.queue_scanout(source, &alloc, ScanoutFlip::Address(addr)) {
         Ok(()) => STATUS::SUCCESS,
         Err(e) => {
             error!("{}: failed to queue scanout: {:?}", function!(), e);
@@ -2088,39 +2092,89 @@ unsafe extern "C" fn set_vidpn_source_address_with_multiplane_overlay2(adapter: 
     STATUS::NOT_IMPLEMENTED.to_u32()
 }
 
+// Bits of DXGK_PLANE_SPECIFIC_INPUT_FLAGS
+const PLANE_ENABLED: u32 = 0x1;
+
 unsafe extern "C" fn set_vidpn_source_address_with_multiplane_overlay3(adapter: HANDLE, set_vidpn_source_address_with_multiplane_overlay3: *mut DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3) -> NTSTATUS {
     trace!("{}", function!());
+
     let gpu = check_handle!(adapter: Adapter);
+    let args = check_arg!(set_vidpn_source_address_with_multiplane_overlay3);
 
-    let set_vidpn_source_address_with_multiplane_overlay3 = check_arg!(set_vidpn_source_address_with_multiplane_overlay3);
-    let planes = slice_from_raw_parts(unsafe { transmute::<_, *mut &DXGK_MULTIPLANE_OVERLAY_PLANE3>(set_vidpn_source_address_with_multiplane_overlay3.ppPlanes) }, set_vidpn_source_address_with_multiplane_overlay3.PlaneCount as _);
-    let disabling_planes = planes.iter().fold(true, |d, plane| d && !plane.InputFlags.Enabled());
-    if disabling_planes {
-        return STATUS::SUCCESS.to_u32()
+    let planes: &[*mut DXGK_MULTIPLANE_OVERLAY_PLANE3] = if args.PlaneCount == 0 || args.ppPlanes.is_null() {
+        &[]
+    } else {
+        unsafe { core::slice::from_raw_parts(args.ppPlanes, args.PlaneCount as usize) }
+    };
+
+    // The adapter offers no overlay planes (DxgkDdiGetMultiPlaneOverlayCaps
+    // fails), so the kernel gives at most one plane to show: the primary,
+    // which it flips through here instead of DxgkDdiSetVidPnSourceAddress.
+    // Planes it only takes down (DisableMPOPlanes after a mode change) need
+    // nothing done.
+    // What it refuses it fails with STATUS_INVALID_PARAMETER: besides success, the entry point is documented to
+    // return only that (a flip it could not take) and STATUS_RETRY (call again at PASSIVE_LEVEL)
+    let mut enabled = None;
+    for &plane in planes {
+        let Some(plane) = (unsafe { plane.as_ref() }) else {
+            error!("{}: plane is null", function!());
+            return STATUS::INVALID_PARAMETER.to_u32();
+        };
+
+        if unsafe { plane.InputFlags.__bindgen_anon_1.Value } & PLANE_ENABLED == 0 {
+            continue;
+        }
+
+        if let Some(other) = enabled.replace(plane) {
+            error!("{}: cannot show layers {} and {} at once: the adapter has a single plane", function!(), other.LayerIndex, plane.LayerIndex);
+            return STATUS::INVALID_PARAMETER.to_u32();
+        }
     }
 
-    // TODO: this is an ugly hack to workaround NULL dereference in dxgkrnl
-    // It really should not expect us to set set_vidpn_source_address_with_multiplane_overlay3
-    if planes.len() == 1 && planes[0].ContextCount == 1 {
-        let context_data = slice_from_raw_parts(unsafe { transmute::<_, *mut &DXGK_PRIMARYCONTEXTDATA>(planes[0].ppContextData) }, planes[0].ContextCount as _)[0];
-        let alloc = check_handle_arc!(context_data.hAllocation: Allocation);
-        let source = set_vidpn_source_address_with_multiplane_overlay3.VidPnSourceId;
+    let Some(plane) = enabled else {
+        return STATUS::SUCCESS.to_u32();
+    };
 
-        return match gpu.queue_scanout(source, &alloc, 0) {
-            Ok(()) => STATUS::SUCCESS,
-            Err(e) => {
-                error!("{}: failed to queue scanout: {:?}", function!(), e);
-                e.0
-            },
-        }.to_u32();
+    let context_data = if plane.ContextCount > 0 && !plane.ppContextData.is_null() {
+        unsafe { (*plane.ppContextData).as_ref() }
+    } else {
+        None
+    };
+    let Some(context_data) = context_data else {
+        error!("{}: layer {} has no allocation", function!(), plane.LayerIndex);
+        return STATUS::INVALID_PARAMETER.to_u32();
+    };
+
+    // The plane is scanned out whole, unscaled and unrotated, as a primary
+    // is: what else the kernel asks for here, it was never told the
+    // adapter can do
+    let unscaled = |src: &RECT, dst: &RECT| (src.right - src.left, src.bottom - src.top) == (dst.right - dst.left, dst.bottom - dst.top);
+    // 0 is no rotation given
+    let unrotated = |rotation: D3DDDI_ROTATION| rotation == D3DDDI_ROTATION::D3DDDI_ROTATION_IDENTITY || rotation.0 == 0;
+    let attrs = &plane.PlaneAttributes;
+    let (src, dst) = (&attrs.SrcRect, &attrs.DstRect);
+    let post = unsafe { args.pPostComposition.as_ref() }.is_none_or(|post|
+        unscaled(&post.SrcRect, &post.DstRect) && unrotated(post.Rotation)
+    );
+    let (unscaled, unrotated) = (unscaled(src, dst), unrotated(attrs.Rotation));
+    if !unscaled || !unrotated || !post {
+        error!("{}: layer {}: cannot scale or rotate a plane: src ({}, {}, {}, {}), dst ({}, {}, {}, {}), rotation {}, post-composition scales or rotates: {}",
+            function!(), plane.LayerIndex, src.left, src.top, src.right, src.bottom, dst.left, dst.top, dst.right, dst.bottom, attrs.Rotation.0, !post);
+        return STATUS::INVALID_PARAMETER.to_u32();
     }
 
-    error!("{}: not implemented: {:?}", function!(), set_vidpn_source_address_with_multiplane_overlay3);
-    for plane in planes {
-        error!("{}: plane {:?}", function!(), plane);
-    }
+    let alloc = check_handle_arc!(context_data.hAllocation: Allocation);
 
-    STATUS::NOT_IMPLEMENTED.to_u32()
+    // Queued as a flip through SetVidPnSourceAddress is, immediate or not,
+    // except that its vsync names the plane's PresentId
+    let flip = ScanoutFlip::Plane { layer: plane.LayerIndex, present_id: plane.PresentId };
+    match gpu.queue_scanout(args.VidPnSourceId, &alloc, flip) {
+        Ok(()) => STATUS::SUCCESS,
+        Err(e) => {
+            error!("{}: failed to queue scanout: {:?}", function!(), e);
+            STATUS::INVALID_PARAMETER
+        },
+    }.to_u32()
 }
 
 unsafe extern "C" fn set_timings_from_vidpn(adapter: HANDLE, set_timings_from_vidpn: *mut DXGKARG_SETTIMINGSFROMVIDPN) -> NTSTATUS {
