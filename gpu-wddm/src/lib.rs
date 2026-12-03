@@ -1206,6 +1206,9 @@ unsafe extern "C" fn destroy_device(device: HANDLE) -> NTSTATUS {
     STATUS::SUCCESS.to_u32()
 }
 
+/// The blt of one present takes a few hundred bytes.
+const HW_QUEUE_PRESENT_DMA_BUFFER_SIZE: u32 = 64 * 1024;
+
 unsafe extern "C" fn create_context(device: HANDLE, create_context: *mut DXGKARG_CREATECONTEXT) -> NTSTATUS {
     trace!("{}", function!());
     let device = check_handle_arc!(device: Device);
@@ -1290,11 +1293,15 @@ unsafe extern "C" fn create_context(device: HANDLE, create_context: *mut DXGKARG
                 }
 
                 create_context.hContext = TaggedExt::into_arc_handle(context);
-                create_context.ContextInfo.DmaBufferSegmentSet = 0;
-                create_context.ContextInfo.DmaBufferSize = 0;
+                // A DMA buffer for the blt of a present on one of the context's hardware queues
+                // (DxgkDdiPresentToHwQueue): without one dxgkrnl fails every windowed present of a D3D12 queue
+                // (D3D9On12, D3D11On12) with STATUS_NO_MEMORY. It is mapped into the GPU address space, so it has to
+                // come from a segment.
+                create_context.ContextInfo.DmaBufferSegmentSet = MemorySegment::Aperture3D.mask();
+                create_context.ContextInfo.DmaBufferSize = HW_QUEUE_PRESENT_DMA_BUFFER_SIZE;
                 create_context.ContextInfo.DmaBufferPrivateDataSize = uapi::MAX_SUBMIT_COMMAND_VIRTUAL_SIZE;
-                create_context.ContextInfo.AllocationListSize = 0;
-                create_context.ContextInfo.PatchLocationListSize = 0;
+                create_context.ContextInfo.AllocationListSize = (DXGK_PRESENT_MAX_INDEX + 1) * 2;
+                create_context.ContextInfo.PatchLocationListSize = (DXGK_PRESENT_MAX_INDEX + 1) * 2;
                 create_context.ContextInfo.Caps.set_NoPatchingRequired(true);
                 create_context.ContextInfo.Caps.set_DriverManagesResidency(true);
             }
@@ -1942,8 +1949,17 @@ unsafe extern "C" fn signal_monitored_fence(context: HANDLE, signal_monitored_fe
 }
 
 unsafe extern "C" fn present_to_hw_queue(hw_queue: HANDLE, present: *mut DXGKARG_PRESENT) -> NTSTATUS {
-    error!("{}: not implemented", function!());
-    STATUS::NOT_IMPLEMENTED.to_u32()
+    trace!("{}", function!());
+    let hw_queue = check_handle_arc!(hw_queue: HwQueue);
+    let present = check_arg!(mut present);
+
+    match hw_queue.context.device.present_to_hw_queue(&hw_queue, present) {
+        Ok(()) => STATUS::SUCCESS,
+        Err(status) => {
+            error!("failed to present to hw queue: {:?}", status);
+            status.0
+        },
+    }.to_u32()
 }
 
 unsafe extern "C" fn validate_submit_command(context: HANDLE, args: *mut DXGKARG_VALIDATESUBMITCOMMAND) -> NTSTATUS {

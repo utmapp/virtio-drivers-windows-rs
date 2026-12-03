@@ -36,6 +36,7 @@ use zerocopy::*;
 use microseh;
 use offset_allocator;
 use crossbeam_queue::*;
+use smallvec::SmallVec;
 
 use wdk::{
     dxgkrnl::*,
@@ -281,6 +282,86 @@ impl Device {
 
         debug!("{}: resource layout: {:?}", function!(), layout);
         Ok(layout)
+    }
+
+    /// DxgkDdiPresentToHwQueue: the blt of a present on a hardware queue (a windowed D3D12 present, which dxgkrnl
+    /// copies into the window's redirection surface), built into the DMA buffer dxgkrnl then submits to that queue
+    /// (Adapter::submit_command_to_hw_queue). Unlike DxgkDdiPresent the allocations come as
+    /// DXGK_PRESENTALLOCATIONINFO, and nothing is patched: the commands name resources, not addresses.
+    ///
+    /// The presents of D3D11 devices run on the blit engine's context, but these cannot. The user-mode driver chooses
+    /// where a present runs. For a command queue that has a hardware queue, the D3D12 runtime only lets it choose
+    /// among hardware queues: the pointer for contexts that it passes to pfnPresent is NULL.
+    ///
+    /// The private data of every other submission to the queue comes from user mode, so what the submission needs is
+    /// kept by the queue (HwQueue::keep_built_present), and the private data only carries a token naming it. A present
+    /// which is not a blt with a source, a destination and a DMA buffer (a flip, say) succeeds with nothing to blt, as
+    /// DxgkDdiPresent answers it, and its submission only completes in its turn.
+    pub fn present_to_hw_queue(&self, hw_queue: &HwQueue, present: &mut DXGKARG_PRESENT) -> Result<(), NtStatus> {
+        trace!("{}: device: {:?}, flags: {:?}", function!(), self, present.Flags);
+
+        if (present.DmaBufferPrivateDataSize as usize) < size_of::<HwQueuePresentToken>() {
+            error!("{}: no dma private data (not enough space: {} < size_of::<HwQueuePresentToken>())", function!(), present.DmaBufferPrivateDataSize);
+            return Err(NtStatus(STATUS::GRAPHICS_INSUFFICIENT_DMA_BUFFER));
+        }
+
+        if present.pDmaBufferPrivateData.is_null() {
+            error!("{}: no dma private data", function!());
+            return Err(NtStatus(STATUS::INVALID_PARAMETER));
+        }
+
+        let dma_priv = self.build_hw_queue_present(present)?;
+        let key = hw_queue.keep_built_present(&self.chan, dma_priv, present.pDmaBufferPrivateData as usize)?;
+
+        unsafe {
+            (present.pDmaBufferPrivateData as *mut HwQueuePresentToken).write_unaligned(HwQueuePresentToken::new(key));
+            present.pDmaBufferPrivateData = present.pDmaBufferPrivateData.byte_add(size_of::<HwQueuePresentToken>());
+            present.DmaBufferPrivateDataSize -= size_of::<HwQueuePresentToken>() as u32;
+        }
+
+        Ok(())
+    }
+
+    fn build_hw_queue_present(&self, present: &mut DXGKARG_PRESENT) -> Result<Option<CommandDmaPrivate>, NtStatus> {
+        let allocations = unsafe {
+            slice_from_raw_parts(present.__bindgen_anon_1.pAllocationInfo, (DXGK_PRESENT_MAX_INDEX + 1) as usize)
+        };
+
+        let Some(src): Option<Arc<DeviceSpecificAllocation>> = TaggedExt::from_arc_handle_clone(allocations[DXGK_PRESENT_SOURCE_INDEX as usize].hDeviceSpecificAllocation) else {
+            warn!("{}: no source allocation, flags: {:?}", function!(), present.Flags);
+            return Ok(None);
+        };
+
+        let Some(dst): Option<Arc<DeviceSpecificAllocation>> = TaggedExt::from_arc_handle_clone(allocations[DXGK_PRESENT_DESTINATION_INDEX as usize].hDeviceSpecificAllocation) else {
+            if present.Flags.Flip() || present.Flags.FlipWithNoWait() {
+                debug!("{}: no destination allocation, flags: {:?}", function!(), present.Flags);
+            } else {
+                warn!("{}: no destination allocation, flags: {:?}", function!(), present.Flags);
+            }
+            return Ok(None);
+        };
+
+        if !present.Flags.Blt() {
+            warn!("{}: no blit, flags: {:?}", function!(), present.Flags);
+            return Ok(None);
+        }
+
+        if present.pDmaBuffer.is_null() {
+            warn!("{}: no dma buffer, flags: {:?}", function!(), present.Flags);
+            return Ok(None);
+        }
+
+        let Some(src_alloc) = src.alloc.upgrade() else {
+            error!("{}: src allocation no longer exists", function!());
+            return Err(NtStatus(STATUS::INVALID_HANDLE));
+        };
+
+        let Some(dst_alloc) = dst.alloc.upgrade() else {
+            error!("{}: dst allocation no longer exists", function!());
+            return Err(NtStatus(STATUS::INVALID_HANDLE));
+        };
+
+        self.build_blt_present(present, src, dst, src_alloc, dst_alloc).map(Some)
     }
 
     pub fn present(&self, present: &mut DXGKARG_PRESENT) -> Result<(), NtStatus> {
@@ -1232,6 +1313,96 @@ pub struct HwQueue {
     pub fence: D3DKMT_HANDLE,
     pub fence_cpu_va: NonNull<u64>,
     fence_signals: ReorderingQueue,
+    /// Presents built for the queue (DxgkDdiPresentToHwQueue) whose DMA buffer dxgkrnl has not submitted yet, by
+    /// the key of the token in that buffer's private data. This lock raises the IRQL, because a submission that
+    /// takes a present can run at DISPATCH_LEVEL. If a thread could be preempted while it holds the lock, that
+    /// submission could wait forever.
+    built_presents: SpinMutex<SmallVec<[BuiltPresent; 1]>>,
+    next_present_key: AtomicU64,
+    /// Work submitted to the queue which waits behind a present, and the presents which are not complete yet
+    /// (GpuChannel::run_hw_queue). Taken from the queue handler and from submitting threads, so it raises the IRQL;
+    /// it is held only to look at the work and queue it.
+    pub order: SpinMutex<HwQueueOrder>,
+    next_present_seq: AtomicU64,
+}
+
+/// The private data of a present's DMA buffer on a hardware queue: what the driver kept of the present is named by
+/// its key, so nothing user mode could write into the private data of its own submissions is ever trusted.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HwQueuePresentToken {
+    tag: u64,
+    key: u64,
+}
+
+const VIRTIO_GPU_HW_QUEUE_PRESENT_TAG: u64 = u64::from_ne_bytes(*b"VGPUHWQP");
+
+impl HwQueuePresentToken {
+    fn new(key: u64) -> Self {
+        Self { tag: VIRTIO_GPU_HW_QUEUE_PRESENT_TAG, key }
+    }
+
+    /// The key of the present a submission's private data names, if it names one.
+    pub fn read(data: *const core::ffi::c_void, size: usize) -> Option<u64> {
+        if data.is_null() || size < size_of::<Self>() {
+            return None;
+        }
+        let token = unsafe { (data as *const Self).read_unaligned() };
+        (token.tag == VIRTIO_GPU_HW_QUEUE_PRESENT_TAG).then_some(token.key)
+    }
+}
+
+/// A present built for a hardware queue, until dxgkrnl submits its DMA buffer.
+#[derive(Debug)]
+pub struct BuiltPresent {
+    key: u64,
+    /// The private data its token was written into: a token read anywhere else names nothing.
+    at: usize,
+    /// The commands of the blt (none for a flip), copied out of the DMA buffer, which the queue may send only after
+    /// the work submitted before the present is done. They carry no fence id until they are sent.
+    pub commands: SmallVec<[HwQueueCommand; 3]>,
+    pub allocations: AllocationsBatch,
+}
+
+/// The work of a hardware queue which waits behind a present. The host runs the queue's command buffers in order,
+/// but a present's blt goes to the host on its own: it is held until the work submitted before it is done, or it
+/// would copy a frame the queue has not finished, and what is submitted after it is held until it has been sent.
+///
+/// Presents complete in the order they were submitted: one the host answers first (a flip, with nothing to send)
+/// waits in `presents` for those before it.
+#[derive(Debug, Default)]
+pub struct HwQueueOrder {
+    pub pending: SmallVec<[HwQueueWork; 2]>,
+    /// The presents submitted and not complete yet, by sequence number, with the completion of those the host has
+    /// answered.
+    pub presents: SmallVec<[(u64, Option<PresentCompletion>); 2]>,
+}
+
+#[derive(Debug)]
+pub enum HwQueueWork {
+    Present(ParkedPresent),
+    CommandBuffer {
+        command: HwQueueCommand,
+        fence: u64,
+    },
+}
+
+#[derive(Debug)]
+pub struct ParkedPresent {
+    /// Sent once the queue has completed this value: what was submitted to it before the present.
+    pub after: u64,
+    pub commands: SmallVec<[HwQueueCommand; 3]>,
+    pub completion: Arc<PresentCompletion>,
+}
+
+/// What a present's commands release when the host has answered the last of them.
+#[derive(Debug)]
+pub struct PresentCompletion {
+    /// Its place among the presents of its queue (HwQueueOrder::presents)
+    pub seq: u64,
+    pub allocations: AllocationsBatch,
+    pub fence_cpu_va: NonNull<u64>,
+    pub fence: u64,
 }
 
 impl HwQueue {
@@ -1243,7 +1414,95 @@ impl HwQueue {
             fence,
             fence_cpu_va,
             fence_signals: ReorderingQueue::new(0),
+            built_presents: SpinMutex::new(SmallVec::new()),
+            next_present_key: AtomicU64::new(1),
+            order: SpinMutex::new(HwQueueOrder::default()),
+            next_present_seq: AtomicU64::new(0),
         })?)
+    }
+
+    /// Keeps what the submission of a present built for this queue needs (dma_priv: None for a flip), and returns the
+    /// key which names it in the private data at `at`. Its commands are copied out of the DMA buffer, which nothing
+    /// refers to once dxgkrnl has submitted it. A present built into the same private data before and never
+    /// submitted goes. On failure the allocations are released, as of a present which never ran.
+    pub fn keep_built_present(&self, chan: &GpuChannel, dma_priv: Option<CommandDmaPrivate>, at: usize) -> Result<u64, NtStatus> {
+        let CommandDmaPrivate { commands, allocations, written, .. } = dma_priv.unwrap_or_default();
+        let allocations = AllocationsBatch::new(allocations, written);
+
+        let copy = || {
+            let mut copies = SmallVec::<[HwQueueCommand; 3]>::new();
+            copies.try_reserve(commands.len()).map_err(|_| NtStatus(STATUS::NO_MEMORY))?;
+            for cmd in commands.iter() {
+                let Some(dma) = cmd.dma() else {
+                    error!("{}: command {:?} has no dma", function!(), cmd);
+                    return Err(NtStatus(STATUS::INVALID_PARAMETER));
+                };
+                copies.push(chan.prepare_hw_queue_command(unsafe { dma.as_ref() })?);
+            }
+            Ok(copies)
+        };
+        let copies = match copy() {
+            Ok(copies) => copies,
+            Err(e) => {
+                allocations.unsent();
+                return Err(e);
+            },
+        };
+
+        let key = self.next_present_key.fetch_add(1, Ordering::SeqCst);
+        let (stale, refused) = {
+            let mut built = self.built_presents.lock();
+            let stale = built.iter().position(|present| present.at == at).map(|i| built.remove(i));
+            if built.try_reserve(1).is_err() {
+                (stale, Some(allocations))
+            } else {
+                built.push(BuiltPresent { key, at, commands: copies, allocations });
+                (stale, None)
+            }
+        };
+        if let Some(stale) = stale {
+            stale.allocations.unsent();
+        }
+        if let Some(allocations) = refused {
+            allocations.unsent();
+            return Err(NtStatus(STATUS::NO_MEMORY));
+        }
+        Ok(key)
+    }
+
+    /// What was kept of the present a submission's token names: only once, only through the private data the token
+    /// was written into, and only for a present built for this queue.
+    pub fn take_built_present(&self, key: u64, at: usize) -> Option<BuiltPresent> {
+        let mut built = self.built_presents.lock();
+        let i = built.iter().position(|present| present.key == key && present.at == at)?;
+        Some(built.remove(i))
+    }
+
+    /// Lets a present go which will never be sent: what it holds is released, as of a present which never ran.
+    pub fn drop_unsent_present(completion: Arc<PresentCompletion>) {
+        if let Some(completion) = Arc::into_inner(completion) {
+            completion.allocations.unsent();
+        }
+    }
+
+    /// The next present's place among the presents of the queue.
+    pub fn next_present_seq(&self) -> u64 {
+        self.next_present_seq.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// Completes a present submitted to this queue (DxgkDdiPresentToHwQueue). dxgkrnl gives each hardware queue a
+    /// present fence of its own besides its progress fence, whose values count that queue's presents (also with two
+    /// queues of one device presenting at once). The fence stays mapped until DxgkDdiDestroyHwQueue returns. That call
+    /// waits until nobody holds a reference to the queue, and our caller holds one, so writing the fence is safe.
+    pub fn signal_present_fence(&self, fence_cpu_va: NonNull<u64>, value: u64) -> Result<(), NtStatus> {
+        // The queue's presents are the fence's only writers here, serialized by its order lock and in submit order
+        // (GpuChannel::drain_hw_queue_presents), so a value never completes a present of another queue; fetch_max
+        // keeps the fence from going backwards against dxgkrnl setting it to u64::MAX when the device is lost.
+        // dxgkrnl's monitored fences are cacheable system memory, where an atomic read-modify-write is well defined.
+        let fence = unsafe { AtomicU64::from_ptr(fence_cpu_va.as_ptr()) };
+        fence.fetch_max(value, Ordering::SeqCst);
+        let _ = self.context.device.dxgk_interface().notify_interrupt_synchronized(Interrupt::MonitoredFenceSignaled(self.context.engine))?;
+        Ok(())
     }
 
     pub fn submit(&self, value: u64) {
@@ -1310,6 +1569,19 @@ impl HwQueue {
 
 impl Drop for HwQueue {
     fn drop(&mut self) {
+        // What is still held releases its allocations. Presents built and never submitted, or submitted and never
+        // sent, never ran.
+        for present in self.built_presents.get_mut().drain(..) {
+            present.allocations.unsent();
+        }
+        let order = self.order.get_mut();
+        for work in order.pending.drain(..) {
+            if let HwQueueWork::Present(present) = work {
+                Self::drop_unsent_present(present.completion);
+            }
+        }
+        order.presents.clear();
+
         let fence_signals = self.fence_signals.pending.get_mut();
         if fence_signals.len() > 0 {
             warn!("{}: missed some signals: {:?}", function!(), fence_signals);

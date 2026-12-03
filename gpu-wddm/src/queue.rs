@@ -84,7 +84,7 @@ use crate::adapter::*;
 use crate::uapi::*;
 use crate::allocation::*;
 use crate::command::{*, Command};
-use crate::device::{Context, HwQueue};
+use crate::device::{Context, HwQueue, HwQueueWork, ParkedPresent, PresentCompletion};
 use crate::vidpn::VidPnOutput;
 
 use crate::map_virtio_error;
@@ -236,15 +236,26 @@ impl AllocationsBatch {
     pub fn new(allocations: SmallVec<[Arc<DeviceSpecificAllocation>; 2]>, written: SmallBitVec) -> Self {
         Self(allocations, written)
     }
+
+    /// Lets the allocations go when the work they were marked busy for never reached the host: they are free, and
+    /// none of them was written. Dropping the batch instead says the work ran.
+    pub fn unsent(mut self) {
+        self.1.clear();
+        for alloc in self.0.drain(..) {
+            if let Some(alloc) = alloc.alloc.upgrade() {
+                alloc.mark_free();
+            }
+        }
+    }
 }
 
 impl Drop for AllocationsBatch {
     fn drop(&mut self) {
         debug_assert!(self.0.len() == self.1.len());
 
-        for (i, (alloc, written)) in self.0.iter().zip(self.1.iter()).enumerate() {
-            let device = alloc.device.upgrade().unwrap();
-
+        // The device is not needed, and may be gone: a present's batch can outlive its hardware queue, and so its
+        // device, when the host answers after the queue was destroyed
+        for (alloc, written) in self.0.iter().zip(self.1.iter()) {
             if let Some(alloc) = alloc.alloc.upgrade() {
                 trace!("{}: marking {:?} free", function!(), alloc);
                 // If this command wrote something to a primary, we might need to flush it on next vsync
@@ -301,6 +312,7 @@ enum Callback<const MAX_INLINE: usize> {
     DmaCompletedWithAllocations(Engine, u32, AllocationsBatch),
     DmaCompletedBatched(Engine, u32, Arc<AllocationsBatch>),
     DmaCompletedHwQueue(Weak<HwQueue>, u64),
+    HwQueuePresentDone(Weak<HwQueue>, Arc<PresentCompletion>),
     VSyncCompleted(u32, ScanoutFlip),
     //AsyncCallback(dyn FnOnce() -> ()),
     // Async(...),
@@ -452,6 +464,32 @@ impl<const MAX_INLINE: usize> MaybeInlineBuffer<MAX_INLINE> {
         })
     }
 
+    fn try_from_bytes(bytes: &[u8]) -> Result<Self, NtStatus> {
+        let size = bytes.len();
+
+        Ok(if size <= MAX_INLINE {
+            MaybeInlineBuffer::Inline {
+                pad: [0; _],
+                len: size as _,
+                data: {
+                    let mut data = [0; _];
+                    (&mut data[..size]).copy_from_slice(bytes);
+                    data
+                }
+            }
+        } else if size <= PAGE_SIZE {
+            let mut v = Vec::<u8, _>::try_with_capacity_in(size, AlignedAlloc::<PAGE_SIZE>)?;
+            v.extend_from_slice(bytes);
+
+            MaybeInlineBuffer::Boxed {
+                data: v.into_boxed_slice(),
+            }
+        } else {
+            error!("cannot handle multi-page boxes yet: size {} is too big)", size);
+            return Err(NtStatus(STATUS::NO_MEMORY));
+        })
+    }
+
     fn try_from_value<T: IntoBytes + KnownLayout + Immutable>(value: T) -> Result<Self, NtStatus> {
         let size = size_of::<T>();
 
@@ -547,6 +585,19 @@ struct Buffer<const IN: usize, const OUT: usize> {
     input: MaybeInlineBuffer<IN>,
     output: MaybeInlineBuffer<OUT>,
     callback: Callback<OUT>,
+}
+
+/// A command of a hardware queue made ready to be sent, so that sending it takes no memory: it takes its fence id as
+/// it is queued (QueueChannel::push).
+pub struct HwQueueCommand {
+    input: MaybeInlineBuffer<CONTROL_COMMAND_SIZE>,
+    output: MaybeInlineBuffer<CONTROL_RESPONSE_SIZE>,
+}
+
+impl core::fmt::Debug for HwQueueCommand {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HwQueueCommand").field("len", &self.input.as_ref().len()).finish()
+    }
 }
 
 struct Buffers<const BUFFERS: usize, const IN: usize, const OUT: usize> {
@@ -1108,13 +1159,24 @@ impl<const Q: u16, const SIZE: usize, const IN: usize, const OUT: usize> Queue<Q
             },
 
             Callback::DmaCompletedHwQueue(hw_queue, fence) => {
+                // A queue destroyed meanwhile completes nothing more
                 if let Some(hw_queue) = hw_queue.upgrade() {
-                    chan.data.notify_hw_queue(hw_queue, fence);
+                    chan.data.notify_hw_queue(hw_queue.clone(), fence);
+                    chan.run_hw_queue(&hw_queue);
                 } else {
                     warn!("{}: hw queue {:?} is already destroyed", function!(), hw_queue.as_ptr());
                 }
 
                 self.mark_free(i);
+            },
+
+            Callback::HwQueuePresentDone(hw_queue, completion) => {
+                self.mark_free(i);
+
+                // The completion of a present on a queue destroyed meanwhile only releases what it holds
+                if let Some(completion) = Arc::into_inner(completion) && let Some(hw_queue) = hw_queue.upgrade() {
+                    chan.complete_hw_queue_present(&hw_queue, completion);
+                }
             },
 
             Callback::VSyncCompleted(scanout, flip) => {
@@ -2259,6 +2321,177 @@ impl GpuChannel {
         let output = MaybeInlineBuffer::try_new_zeroed::<gpu::CtrlHeader>()?;
 
         self.control.request_async_buf(input, output, callback.into())
+    }
+
+    /// A command of a hardware queue, copied out of the DMA buffer it was built in and made ready to be sent.
+    pub fn prepare_hw_queue_command(&self, cmd: &[u8]) -> Result<HwQueueCommand, NtStatus> {
+        Ok(HwQueueCommand {
+            input: MaybeInlineBuffer::try_from_bytes(cmd)?,
+            output: MaybeInlineBuffer::try_new_zeroed::<gpu::CtrlHeader>()?,
+        })
+    }
+
+    fn prepare_hw_queue_command_buffer(&self, ctx_id: NonZero<u32>, ring: Option<u8>, data: &[u8]) -> Result<HwQueueCommand, NtStatus> {
+        let hdr = gpu::CmdSubmit3D {
+            header: self.new_header(gpu::Command::SUBMIT_3D, true, Some(ctx_id), ring),
+            size: data.len() as _,
+            _padding: 0,
+        };
+
+        Ok(HwQueueCommand {
+            input: MaybeInlineBuffer::try_from_hdr_with_body(hdr, data)?,
+            output: MaybeInlineBuffer::try_new_zeroed::<gpu::CtrlHeader>()?,
+        })
+    }
+
+    /// A command buffer submitted to a hardware queue: sent now, or, while a present waits on the queue, held behind
+    /// it (HwQueueOrder). It is made ready to be sent first, so that a command buffer which cannot be fails before its
+    /// fence is counted as submitted.
+    pub fn submit_hw_queue_command_buffer(&self, hw_queue: &Arc<HwQueue>, ctx_id: NonZero<u32>, ring: Option<u8>, data: &[u8], fence: u64) -> Result<(), NtStatus> {
+        trace!("{}: ctx {}, ring {:?}, fence {}, data {:?}", function!(), ctx_id, ring, fence, data);
+        let command = self.prepare_hw_queue_command_buffer(ctx_id, ring, data)?;
+
+        let mut order = hw_queue.order.lock();
+        if order.pending.is_empty() {
+            hw_queue.submit(fence);
+            self.control.queue_buf(command.input, command.output, Callback::DmaCompletedHwQueue(Arc::downgrade(hw_queue), fence));
+            return Ok(());
+        }
+
+        order.pending.try_reserve(1).map_err(|_| NtStatus(STATUS::NO_MEMORY))?;
+        hw_queue.submit(fence);
+        order.pending.push(HwQueueWork::CommandBuffer { command, fence });
+        Ok(())
+    }
+
+    /// A present dxgkrnl submitted to a hardware queue (DxgkDdiPresentToHwQueue): sent once the work submitted to the
+    /// queue before it is done, holding back what is submitted after it until then (HwQueueOrder). Its progress fence
+    /// takes its value when the host has answered every command of it and the presents submitted before it are
+    /// complete. On failure the completion is given back.
+    pub fn submit_hw_queue_present(&self, hw_queue: &Arc<HwQueue>, commands: SmallVec<[HwQueueCommand; 3]>, completion: Arc<PresentCompletion>) -> Result<(), (NtStatus, Arc<PresentCompletion>)> {
+        {
+            let mut order = hw_queue.order.lock();
+            if order.pending.try_reserve(1).is_err() || order.presents.try_reserve(1).is_err() {
+                return Err((NtStatus(STATUS::NO_MEMORY), completion));
+            }
+            let after = hw_queue.context.last_submitted_fence();
+            order.presents.push((completion.seq, None));
+            order.pending.push(HwQueueWork::Present(ParkedPresent { after, commands, completion }));
+        }
+        self.run_hw_queue(hw_queue);
+        Ok(())
+    }
+
+    /// Sends the work of a hardware queue whose turn has come, in the order it was submitted: called whenever the
+    /// queue completes work. Sending only queues commands made ready before, under the queue's lock, so that what is
+    /// sent from two threads at once still reaches the host in order.
+    pub fn run_hw_queue(&self, hw_queue: &Arc<HwQueue>) {
+        // Read the fence before locking the queue's order. If a completion advances the fence after
+        // this, it calls this function again, so no work is missed.
+        let completed = hw_queue.read_progress_fence_value();
+        loop {
+            // A present with nothing in flight, which the caller completes outside the lock
+            let unsent = {
+                let mut order = hw_queue.order.lock();
+                let mut unsent = None;
+                loop {
+                    let ready = match order.pending.first() {
+                        None => break,
+                        Some(HwQueueWork::Present(present)) => completed >= present.after,
+                        Some(HwQueueWork::CommandBuffer { .. }) => true,
+                    };
+                    if !ready {
+                        break;
+                    }
+
+                    match order.pending.remove(0) {
+                        HwQueueWork::Present(present) => if let Some(completion) = self.send_hw_queue_present(hw_queue, present) {
+                            unsent = Some(completion);
+                            break;
+                        },
+                        HwQueueWork::CommandBuffer { command, fence } => {
+                            self.control.queue_buf(command.input, command.output, Callback::DmaCompletedHwQueue(Arc::downgrade(hw_queue), fence));
+                        },
+                    }
+                }
+                unsent
+            };
+            match unsent {
+                Some(completion) => self.complete_hw_queue_present(hw_queue, completion),
+                None => break,
+            }
+        }
+    }
+
+    /// Sends the commands of a present. Returns its completion when nothing of it is in flight (it has no commands,
+    /// or the host has answered them already): the caller completes it then.
+    fn send_hw_queue_present(&self, hw_queue: &Arc<HwQueue>, present: ParkedPresent) -> Option<PresentCompletion> {
+        let ParkedPresent { commands, completion, .. } = present;
+        for command in commands {
+            self.control.queue_buf(command.input, command.output, Callback::HwQueuePresentDone(Arc::downgrade(hw_queue), completion.clone()));
+        }
+        Arc::into_inner(completion)
+    }
+
+    /// A present submitted to a hardware queue which failed still completes in its turn: as a present with nothing to
+    /// send, after the work submitted before it and the presents before it. Only when even that cannot be queued is
+    /// its fence signalled at once.
+    pub fn fail_hw_queue_present(&self, hw_queue: &Arc<HwQueue>, fence_cpu_va: NonNull<u64>, fence: u64) {
+        let completion = PresentCompletion { seq: hw_queue.next_present_seq(), allocations: AllocationsBatch::new(SmallVec::new(), SmallBitVec::new()), fence_cpu_va, fence };
+        let Ok(completion) = Arc::try_new(completion) else {
+            Self::signal_hw_queue_present_now(hw_queue, fence_cpu_va, fence);
+            return;
+        };
+        if let Err((_, completion)) = self.submit_hw_queue_present(hw_queue, SmallVec::new(), completion) {
+            drop(completion);
+            Self::signal_hw_queue_present_now(hw_queue, fence_cpu_va, fence);
+        }
+    }
+
+    /// The host has answered every command of a present that was sent, or it had none: it completes once the presents
+    /// submitted to the queue before it have. Its allocations are let go now, before its fence says it is complete,
+    /// so that nothing sees them busy once it is.
+    pub fn complete_hw_queue_present(&self, hw_queue: &Arc<HwQueue>, mut completion: PresentCompletion) {
+        drop(core::mem::replace(&mut completion.allocations, AllocationsBatch::new(SmallVec::new(), SmallBitVec::new())));
+        let seq = completion.seq;
+        let untracked = {
+            let mut order = hw_queue.order.lock();
+            match order.presents.iter_mut().find(|(s, _)| *s == seq) {
+                Some(entry) => {
+                    entry.1 = Some(completion);
+                    None
+                },
+                None => Some(completion),
+            }
+        };
+        match untracked {
+            Some(PresentCompletion { fence_cpu_va, fence, .. }) => Self::signal_hw_queue_present_now(hw_queue, fence_cpu_va, fence),
+            None => Self::drain_hw_queue_presents(hw_queue),
+        }
+    }
+
+    /// Completes the presents at the head of a queue's order whose host has answered them. Their fences are signalled
+    /// under the queue's lock, so that a queue's presents reach them one at a time and in order.
+    fn drain_hw_queue_presents(hw_queue: &Arc<HwQueue>) {
+        let mut order = hw_queue.order.lock();
+        while let Some((_, Some(_))) = order.presents.first() {
+            let Some(PresentCompletion { fence_cpu_va, fence, .. }) = order.presents.remove(0).1 else {
+                unreachable!();
+            };
+            Self::signal_present_fence_locked(hw_queue, fence_cpu_va, fence);
+        }
+    }
+
+    /// Signals a present's fence out of turn, still under the queue's lock.
+    fn signal_hw_queue_present_now(hw_queue: &Arc<HwQueue>, fence_cpu_va: NonNull<u64>, fence: u64) {
+        let _order = hw_queue.order.lock();
+        Self::signal_present_fence_locked(hw_queue, fence_cpu_va, fence);
+    }
+
+    fn signal_present_fence_locked(hw_queue: &Arc<HwQueue>, fence_cpu_va: NonNull<u64>, fence: u64) {
+        let _ = hw_queue.signal_present_fence(fence_cpu_va, fence).inspect_err(|e|
+            error!("{}: failed to signal a present: {:?}", function!(), e)
+        );
     }
 
     pub fn submit_command_buffer_with_fence(&self, engine: Engine, ctx_id: NonZero<u32>, ring: Option<u8>, data: &[u8]) -> Result<u64, NtStatus> {

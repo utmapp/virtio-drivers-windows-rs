@@ -2718,6 +2718,51 @@ impl Adapter {
             return Err(NtStatus(STATUS::INVALID_PARAMETER));
         };
 
+        // The blt of a present (DxgkDdiPresentToHwQueue): dxgkrnl submits it to the queue the present was made on,
+        // which orders it, with Flags.Present set and a present fence of that queue's, not its progress fence. The
+        // flag is dxgkrnl's alone ("set to zero for user mode driver generated command buffers"), so the private data
+        // of a submission without it is user mode's and is never looked into for a present. A present's private data
+        // is only the token Device::present_to_hw_queue wrote, naming what the queue kept of the present; a token
+        // which names no present built for this queue, through this very private data, is refused.
+        if submit_command.Flags.Present() {
+            let key = HwQueuePresentToken::read(submit_command.pDmaBufferPrivateData as *const _, submit_command.DmaBufferPrivateDataSize as usize);
+            // A present's completion is written to its fence out of the queue's order, which only a present fence
+            // can take: on the progress fence it would complete the queue's command buffers early and break its
+            // fence id sequence. dxgkrnl is not known to do this; it is refused without touching the fence, and the
+            // present it names is let go.
+            if fence_cpu_va == hw_queue.fence_cpu_va {
+                error!("{}: a present on the queue's progress fence", function!());
+                if let Some(present) = key.and_then(|key| hw_queue.take_built_present(key, submit_command.pDmaBufferPrivateData as usize)) {
+                    present.allocations.unsent();
+                }
+                return Err(NtStatus(STATUS::INVALID_PARAMETER));
+            }
+            // A present which fails still completes in its turn, or what waits for it would wait for good
+            let fail = |status: NtStatus| {
+                chan.fail_hw_queue_present(&hw_queue, fence_cpu_va, current_fence);
+                Err(status)
+            };
+            let Some(key) = key else {
+                error!("{}: a present without a token", function!());
+                return fail(NtStatus(STATUS::INVALID_PARAMETER));
+            };
+            let Some(present) = hw_queue.take_built_present(key, submit_command.pDmaBufferPrivateData as usize) else {
+                error!("{}: no present {} was built for this queue", function!(), key);
+                return fail(NtStatus(STATUS::INVALID_PARAMETER));
+            };
+            let BuiltPresent { commands, allocations, .. } = present;
+            // Made without its allocations first, so that they are still at hand if it cannot be
+            let Ok(mut completion) = Arc::try_new(PresentCompletion { seq: hw_queue.next_present_seq(), allocations: AllocationsBatch::new(SmallVec::new(), SmallBitVec::new()), fence_cpu_va, fence: current_fence }) else {
+                allocations.unsent();
+                return fail(NtStatus(STATUS::NO_MEMORY));
+            };
+            Arc::get_mut(&mut completion).unwrap().allocations = allocations;
+            return chan.submit_hw_queue_present(&hw_queue, commands, completion).or_else(|(status, completion)| {
+                HwQueue::drop_unsent_present(completion);
+                fail(status)
+            });
+        }
+
         if fence_cpu_va != hw_queue.fence_cpu_va {
             error!("{}: hw queue fence address != submit fence address ({:?} != {:?})", function!(), fence_cpu_va, hw_queue.fence_cpu_va);
             return Err(NtStatus(STATUS::INVALID_PARAMETER));
@@ -2769,7 +2814,7 @@ impl Adapter {
                 debug!("{}: header: {:?}, ring: {:?}, ctx: {:?}", function!(), hdr, hdr.ring(), ctx);
                 let ctx = ctx.ok_or(STATUS::REINITIALIZATION_NEEDED)?;
 
-                chan.submit_command_buffer(SubmitCommandCallback::DmaCompletedHwQueue(hw_queue, current_fence), ctx, hdr.ring(), data)
+                chan.submit_hw_queue_command_buffer(&hw_queue, ctx, hdr.ring(), data, current_fence)
 
                 // TODO: wait here until not actually submitted or at least until there is enough space
                 // Notification event when queue is <80% full would probably do for UMD submissions and
