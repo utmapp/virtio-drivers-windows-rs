@@ -573,24 +573,38 @@ struct AsyncQueue<T> {
     event: KeEvent,
 
     q: SegQueue<T>,
+    /// The fence ids of the device's commands, which a command takes as it is queued.
+    fences: Arc<FenceTracker>,
+    /// Held while a command takes its fence id and is queued: the queue's single reader sends them in the order they
+    /// were queued, so the device gets fence ids in the order they were given, whichever thread queued them.
+    order: SpinMutex<()>,
 }
 
 impl<T> AsyncQueue<T> {
-    fn try_new() -> Result<Pin<Arc<Self>>, NtStatus> {
-        let q: Pin<Arc<Self>> = Arc::try_pin_init(Self::init())?;
+    fn try_new(fences: Arc<FenceTracker>) -> Result<Pin<Arc<Self>>, NtStatus> {
+        let q: Pin<Arc<Self>> = Arc::try_pin_init(Self::init(fences))?;
         Ok(q)
     }
 
-    fn init() -> impl PinInit<Self, NtStatus> {
+    fn init(fences: Arc<FenceTracker>) -> impl PinInit<Self, NtStatus> {
         pin_init!(Self {
             event <- KeEvent::new(EventType::Synchronization, false),
             q: SegQueue::new(),
+            fences,
+            order: SpinMutex::new(()),
         }? NtStatus)
     }
 
-    fn push(&self, value: T) {
-        self.q.push(value);
+    /// Queues a value, which f readies under the queue's order lock first.
+    fn push_ordered<R>(&self, mut value: T, f: impl FnOnce(&mut T, &FenceTracker) -> R) -> R {
+        let r = {
+            let _order = self.order.lock();
+            let r = f(&mut value, &self.fences);
+            self.q.push(value);
+            r
+        };
         self.event.set();
+        r
     }
 
     fn pop(&self) -> Option<T> {
@@ -615,12 +629,32 @@ const DEFAULT_BLOCKING_TIMEOUT: u32 = 5_000;
 struct QueueChannel<const IN: usize, const OUT: usize>(Pin<Arc<AsyncQueue<Buffer<IN, OUT>>>>);
 
 impl<const IN: usize, const OUT: usize> QueueChannel<IN, OUT> {
-    fn try_new() -> Result<Self, NtStatus> {
-        Ok(Self(AsyncQueue::try_new()?))
+    fn try_new(fences: Arc<FenceTracker>) -> Result<Self, NtStatus> {
+        Ok(Self(AsyncQueue::try_new(fences)?))
+    }
+
+    /// Queues a command for the device. A fenced one (GPU_FLAG_FENCE) takes its fence id now: its id, if it has one.
+    fn push(&self, buffer: Buffer<IN, OUT>) -> Option<u64> {
+        self.0.push_ordered(buffer, |buffer, fences| {
+            let cmd = buffer.input.as_mut();
+            let (mut hdr, _) = gpu::CtrlHeader::read_from_prefix(cmd).ok()?;
+            if hdr.flags & gpu::GPU_FLAG_FENCE == 0 {
+                return None;
+            }
+            hdr.fence_id = fences.next_fence();
+            let _ = hdr.write_to_prefix(cmd);
+            Some(hdr.fence_id)
+        })
     }
 
     pub fn request_async_buf(&self, input: MaybeInlineBuffer<IN>, output: MaybeInlineBuffer<OUT>, callback: Callback<OUT>) -> Result<(), NtStatus> {
-        Ok(self.0.push(Buffer { input, output, callback }))
+        self.push(Buffer { input, output, callback });
+        Ok(())
+    }
+
+    /// Queues a command made ready before, which queueing cannot fail; returns its fence id, if it has one.
+    pub fn queue_buf(&self, input: MaybeInlineBuffer<IN>, output: MaybeInlineBuffer<OUT>, callback: Callback<OUT>) -> Option<u64> {
+        self.push(Buffer { input, output, callback })
     }
 
     pub fn request_async_into_buf<Req: IntoBytes + Immutable + KnownLayout>(&self, req: Req, output: MaybeInlineBuffer<OUT>, callback: Callback<OUT>) -> Result<(), NtStatus> {
@@ -688,13 +722,14 @@ impl<const IN: usize, const OUT: usize> QueueChannel<IN, OUT> {
         self.request_async_buf(input, output, callback)
     }
 
-    // Caller MUST call the corresponding KeEvent::set after queuing all the commands
+    // Each command wakes the queue handler as it is queued (QueueChannel::push)
     pub fn request_async_dma_batched<Rsp: FromBytes + IntoBytes + KnownLayout>(&self, dma: NonNull<[u8]>, engine: Engine, fence: u32, allocations: Arc<AllocationsBatch>) -> Result<(), NtStatus> {
         let input = MaybeInlineBuffer::Dma { data: dma };
         let output = MaybeInlineBuffer::try_new_zeroed::<Rsp>()?;
         let callback = Callback::DmaCompletedBatched(engine, fence, allocations);
 
-        Ok(self.0.push(Buffer { input, output, callback }))
+        self.push(Buffer { input, output, callback });
+        Ok(())
     }
 
     pub fn pop_queued_request(&self) -> Option<Buffer<IN, OUT>> {
@@ -710,7 +745,7 @@ impl<const Q: u16, const SIZE: usize, const IN: usize, const OUT: usize> Queue<Q
     const IN_OK: () = assert!(size_of::<MaybeInlineBuffer<IN>>().is_power_of_two());
     const OUT_OK: () = assert!(size_of::<MaybeInlineBuffer<OUT>>().is_power_of_two());
 
-    pub fn new(pci_transport: &mut PciTransport, access_platform: bool, indirect: bool, event_idx: bool) -> impl Init<Self, NtStatus> {
+    pub fn new(pci_transport: &mut PciTransport, access_platform: bool, indirect: bool, event_idx: bool, fences: Arc<FenceTracker>) -> impl Init<Self, NtStatus> {
         let _ = Self::IN_OK;
         let _ = Self::OUT_OK;
 
@@ -736,7 +771,7 @@ impl<const Q: u16, const SIZE: usize, const IN: usize, const OUT: usize> Queue<Q
         init!(Self {
             queue <- init_queue,
             buffers <- Buffers::new(),
-            chan: QueueChannel::try_new()?,
+            chan: QueueChannel::try_new(fences)?,
             free <- init_free,
         }? NtStatus)
     }
@@ -1392,7 +1427,7 @@ struct GpuData {
     context_id: SimpleIdAllocator,
     offset_allocator: SpinMutex<offset_allocator::Allocator>,
     irq_status: AtomicU32,
-    fence: FenceTracker,
+    fence: Arc<FenceTracker>,
 
     /// VIRGL_CAP_V2_RESOURCE_LAYOUT of the host's virgl capset.
     virgl_resource_layout: AtomicBool,
@@ -1415,7 +1450,7 @@ impl GpuData {
             resource_id: SimpleIdAllocator::new(1),
             context_id: SimpleIdAllocator::new(1),
             offset_allocator: SpinMutex::new(offset_allocator::Allocator::with_max_allocs(shmem_pages, 1024 * 1024)),
-            fence: FenceTracker::new(),
+            fence: Arc::try_new(FenceTracker::new())?,
             virgl_resource_layout: AtomicBool::new(false),
             irq_status: AtomicU32::new(0),
             engines <- init_array_from_fn(|_| EngineState {
@@ -1626,10 +1661,6 @@ pub struct GpuChannel {
 }
 
 impl GpuChannel {
-    fn next_fence(&self) -> u64 {
-        self.data.fence.next_fence()
-    }
-
     pub fn next_resource_id(&self) -> Option<NonZero<u32>> {
         self.data.resource_id.next().map(NonZero::new).flatten()
     }
@@ -1678,12 +1709,10 @@ impl GpuChannel {
     pub fn new_header(&self, hdr_type: gpu::Command, fence: bool, context: Option<NonZero<u32>>, ring: Option<u8>) -> gpu::CtrlHeader {
         let mut flags: u32 = 0;
 
-        let fence_id = if fence {
+        // A fenced command takes its fence id as it is queued (QueueChannel::push)
+        if fence {
             flags |= gpu::GPU_FLAG_FENCE;
-            self.data.fence.next_fence()
-        } else {
-            0
-        };
+        }
 
         let ring_idx = if let Some(ring_idx) = ring {
             flags |= gpu::GPU_FLAG_RING_INDEX;
@@ -1701,7 +1730,7 @@ impl GpuChannel {
         gpu::CtrlHeader {
             hdr_type,
             flags,
-            fence_id,
+            fence_id: 0,
             ctx_id,
             ring_idx,
             _padding: [0; 3],
@@ -2241,13 +2270,9 @@ impl GpuChannel {
             _padding: 0,
         };
 
-        let fence_id = hdr.header.fence_id;
-
         let input = MaybeInlineBuffer::try_from_hdr_with_body(hdr, data)?;
         let output = MaybeInlineBuffer::try_new_zeroed::<gpu::CtrlHeader>()?;
-        self.control.request_async_buf(input, output, Callback::None)?;
-
-        Ok(fence_id)
+        Ok(self.control.queue_buf(input, output, Callback::None).unwrap_or_default())
     }
 
     pub fn get_edid(&self, scanout: u32) -> Result<Box<gpu::Edid>, NtStatus> {
@@ -2406,8 +2431,8 @@ impl QueueHandler {
             let data = Arc::try_init(GpuData::new(interface, shmem))?;
 
             Ok(init!(Self {
-                control <- ControlQueue::new(&mut pci_transport, access_platform, indirect, event_idx),
-                cursor <- CursorQueue::new(&mut pci_transport, access_platform, indirect, event_idx),
+                control <- ControlQueue::new(&mut pci_transport, access_platform, indirect, event_idx, data.fence.clone()),
+                cursor <- CursorQueue::new(&mut pci_transport, access_platform, indirect, event_idx, data.fence.clone()),
                 pci_transport: pci_transport,
                 thread: Box::try_pin_init(Thread::new())?,
                 chan: GpuChannel {
