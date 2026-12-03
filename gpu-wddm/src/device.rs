@@ -354,6 +354,73 @@ impl Device {
             present.pPatchLocationListOut.add(present.PatchLocationListOutSize as _)
         };
 
+        if (present.DmaBufferPrivateDataSize as usize) < size_of::<CommandDmaPrivate>() {
+            error!("{}: no dma private data (not enough space: {} < size_of::<CommandDmaPrivate>())", function!(), present.DmaBufferPrivateDataSize);
+            return Err(NtStatus(STATUS::GRAPHICS_INSUFFICIENT_DMA_BUFFER));
+        }
+
+        if present.pDmaBufferPrivateData.is_null() {
+            error!("{}: no dma private data", function!());
+            return Err(NtStatus(STATUS::INVALID_PARAMETER));
+        }
+
+        let dma_priv = self.build_blt_present(present, src, dst, src_alloc, dst_alloc)?;
+
+        unsafe {
+            let dma_priv_ptr = transmute::<_, *mut CommandDmaPrivate>(present.pDmaBufferPrivateData);
+            dma_priv_ptr.write(dma_priv);
+            present.pDmaBufferPrivateData = present.pDmaBufferPrivateData.byte_add(size_of::<CommandDmaPrivate>());
+            present.DmaBufferPrivateDataSize -= size_of::<CommandDmaPrivate>() as u32;
+        };
+
+        Ok(())
+    }
+
+    /// The bytes one pixel of a linear format takes, for the formats a present blts; None for the others.
+    fn format_block_size(format: u32) -> Option<u64> {
+        Some(match format {
+            VIRGL_FORMAT_B5G6R5_UNORM | VIRGL_FORMAT_B5G5R5A1_UNORM | VIRGL_FORMAT_B5G5R5X1_UNORM |
+            VIRGL_FORMAT_B4G4R4A4_UNORM | VIRGL_FORMAT_B4G4R4X4_UNORM => 2,
+            VIRGL_FORMAT_B8G8R8A8_UNORM | VIRGL_FORMAT_B8G8R8X8_UNORM | VIRGL_FORMAT_A8R8G8B8_UNORM |
+            VIRGL_FORMAT_X8R8G8B8_UNORM | VIRGL_FORMAT_R8G8B8A8_UNORM | VIRGL_FORMAT_R8G8B8X8_UNORM |
+            VIRGL_FORMAT_A8B8G8R8_UNORM | VIRGL_FORMAT_X8B8G8R8_UNORM | VIRGL_FORMAT_B8G8R8A8_SRGB |
+            VIRGL_FORMAT_B8G8R8X8_SRGB | VIRGL_FORMAT_R8G8B8A8_SRGB | VIRGL_FORMAT_R8G8B8X8_SRGB |
+            VIRGL_FORMAT_R10G10B10A2_UNORM | VIRGL_FORMAT_R10G10B10X2_UNORM | VIRGL_FORMAT_B10G10R10A2_UNORM |
+            VIRGL_FORMAT_B10G10R10X2_UNORM | VIRGL_FORMAT_A2B10G10R10_UNORM | VIRGL_FORMAT_A2R10G10B10_UNORM |
+            VIRGL_FORMAT_R11G11B10_FLOAT | VIRGL_FORMAT_R9G9B9E5_FLOAT => 4,
+            VIRGL_FORMAT_R16G16B16A16_FLOAT | VIRGL_FORMAT_R16G16B16X16_FLOAT | VIRGL_FORMAT_R16G16B16A16_UNORM => 8,
+            VIRGL_FORMAT_R32G32B32A32_FLOAT => 16,
+            _ => return None,
+        })
+    }
+
+    /// The box, stride and offset of a transfer of the box at top_left of the size dim. A transfer's box picks
+    /// pixels of the host resource; its offset and stride say where they go in the guest backing, so a box away from
+    /// the origin needs both, or it reads or writes the start of the backing. A 3D resource's backing is packed as
+    /// virglrenderer takes it when a transfer gives no stride; a blob's is its layout. Without the size of the
+    /// format's pixels the box is widened to start at the backing's first pixel, which needs no offset into a row.
+    fn transfer_layout(alloc: &Allocation, top_left: (u32, u32, u32), dim: (u32, u32, u32)) -> ((u32, u32, u32), (u32, u32, u32), u32, u64) {
+        let (x, y, z) = top_left;
+        let (plane_offset, stride, block_size) = match alloc.resource() {
+            VirtioResource::_3D { format, width, .. } => {
+                let block_size = Self::format_block_size(format.0);
+                (0, block_size.map(|size| *width as u64 * size), block_size)
+            },
+            VirtioResource::Blob { layout: Some(layout), .. } if layout.planes[0].stride != 0 =>
+                (layout.planes[0].offset, Some(layout.planes[0].stride), Self::format_block_size(layout.info.format)),
+            VirtioResource::Blob { .. } => (0, None, None),
+        };
+        let stride = stride.and_then(|stride| u32::try_from(stride).ok());
+        match (stride, block_size) {
+            (Some(stride), Some(size)) => (top_left, dim, stride, plane_offset + y as u64 * stride as u64 + x as u64 * size),
+            _ => ((0, 0, z), (x + dim.0, y + dim.1, dim.2), stride.unwrap_or(0), plane_offset),
+        }
+    }
+
+    /// The blt of a present, built into its DMA buffer; what the submission of that buffer needs is returned, the
+    /// allocations already marked busy.
+    fn build_blt_present(&self, present: &mut DXGKARG_PRESENT, src: Arc<DeviceSpecificAllocation>, dst: Arc<DeviceSpecificAllocation>,
+                         src_alloc: Arc<Allocation>, dst_alloc: Arc<Allocation>) -> Result<CommandDmaPrivate, NtStatus> {
         let mut dmabuf_offset = 0;
         let dmabuf = slice_from_raw_parts_mut(present.pDmaBuffer as *mut u8, present.DmaSize as _);
         let mut dma_priv = CommandDmaPrivate::new();
@@ -422,13 +489,12 @@ impl Device {
         }
 
         if src_alloc.needs_transfer() {
-            let top_left = (cover_rect + (dx, dy)).top_left();
-            let dim = cover_rect.dimensions();
+            let (top_left, dim, stride, offset) = Self::transfer_layout(&src_alloc, (cover_rect + (dx, dy)).top_left(), cover_rect.dimensions());
 
             let transfer = CommandTransfer {
                 res_id: src_alloc.id().unwrap().get(),
-                stride: 0,
-                offset: 0,
+                stride,
+                offset,
                 level: 0,
                 layer_stride: 0,
                 r#box: Box3D {
@@ -464,19 +530,20 @@ impl Device {
                 return Err(NtStatus(STATUS::GRAPHICS_INSUFFICIENT_DMA_BUFFER))
             }
 
-            let cmd = Command::virgl_blit(&self.chan, Some(context_id), src_alloc.id().unwrap(), dst_alloc.id().unwrap(), (dx, dy), dst_subrects, None, &mut dmabuf[dmabuf_offset..]);
-            dmabuf_offset += cmd.len();
-            dma_priv.commands.push(cmd);
+            for rects in dst_subrects.chunks(Command::VIRGL_BLIT_MAX_RECTS) {
+                let cmd = Command::virgl_blit(&self.chan, Some(context_id), src_alloc.id().unwrap(), dst_alloc.id().unwrap(), (dx, dy), rects, None, &mut dmabuf[dmabuf_offset..]);
+                dmabuf_offset += cmd.len();
+                dma_priv.commands.push(cmd);
+            }
         }
 
         if dst_alloc.needs_transfer() {
-            let top_left = cover_rect.top_left();
-            let dim = cover_rect.dimensions();
+            let (top_left, dim, stride, offset) = Self::transfer_layout(&dst_alloc, cover_rect.top_left(), cover_rect.dimensions());
 
             let transfer = CommandTransfer {
                 res_id: dst_alloc.id().unwrap().get(),
-                stride: 0,
-                offset: 0,
+                stride,
+                offset,
                 level: 0,
                 layer_stride: 0,
                 r#box: Box3D {
@@ -505,30 +572,13 @@ impl Device {
 
         present.pDmaBuffer = unsafe { present.pDmaBuffer.byte_add(dmabuf_offset) };
 
-        if (present.DmaBufferPrivateDataSize as usize) < size_of::<CommandDmaPrivate>() {
-            error!("{}: no dma private data (not enough space: {} < size_of::<CommandDmaPrivate>())", function!(), present.DmaBufferPrivateDataSize);
-            return Err(NtStatus(STATUS::GRAPHICS_INSUFFICIENT_DMA_BUFFER));
-        }
-
-        if present.pDmaBufferPrivateData.is_null() {
-            error!("{}: no dma private data", function!());
-            return Err(NtStatus(STATUS::INVALID_PARAMETER));
-        }
-
         dst_alloc.mark_busy();
         src_alloc.mark_busy();
 
         dma_priv.attach_allocation(src, false);
         dma_priv.attach_allocation(dst, true);
 
-        unsafe {
-            let dma_priv_ptr = transmute::<_, *mut CommandDmaPrivate>(present.pDmaBufferPrivateData);
-            dma_priv_ptr.write(dma_priv);
-            present.pDmaBufferPrivateData = present.pDmaBufferPrivateData.byte_add(size_of::<CommandDmaPrivate>());
-            present.DmaBufferPrivateDataSize -= size_of::<CommandDmaPrivate>() as u32;
-        };
-
-        Ok(())
+        Ok(dma_priv)
     }
 
     pub fn render(&self, render: &mut DXGKARG_RENDER) -> Result<(), NtStatus> {

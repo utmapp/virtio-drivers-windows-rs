@@ -148,8 +148,13 @@ impl Command {
         }
     }
 
+    /// The most rectangles one blit command carries: a command which fits a page can be sent from a copy (a present
+    /// parked on a hardware queue), so a blt with more rectangles is split into several commands.
+    pub const VIRGL_BLIT_MAX_RECTS: usize = (PAGE_SIZE as usize - size_of::<gpu::CmdSubmit3D>()) / size_of::<VirglResourceCopyRegion>();
+
     pub fn virgl_blit_dma_len(rects: &[RECT]) -> usize {
-        size_of::<gpu::CmdSubmit3D>() + size_of::<VirglResourceCopyRegion>() * rects.len()
+        size_of::<gpu::CmdSubmit3D>() * rects.len().div_ceil(Self::VIRGL_BLIT_MAX_RECTS)
+            + size_of::<VirglResourceCopyRegion>() * rects.len()
     }
 
     pub fn virgl_blit(chan: &GpuChannel, context_id: Option<NonZero<u32>>, src: NonZero<u32>, dst: NonZero<u32>, delta: (i32, i32), rects: &[RECT], ring: Option<u8>, dma: &mut [u8]) -> Self {
