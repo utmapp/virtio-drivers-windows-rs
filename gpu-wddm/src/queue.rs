@@ -295,6 +295,7 @@ enum Callback<const MAX_INLINE: usize> {
     UpdateCursor(SyncEvent, UpdateCursor),
     FreeContextId(NonZero<u32>),
     FreeResourceId(NonZero<u32>),
+    FreeBacking(AlignedBox<[u8]>),
     FreeOffset(offset_allocator::Allocation),
     DmaCompleted(Engine, u32),
     DmaCompletedWithAllocations(Engine, u32, AllocationsBatch),
@@ -987,7 +988,7 @@ impl<const Q: u16, const SIZE: usize, const IN: usize, const OUT: usize> Queue<Q
 
         let callback = take(&mut self.buffers.callbacks[i]);
 
-        self.check_response(i);
+        let done = self.check_response(i);
 
         if let Some(virtio_fence) = self.read_completed_fence(i) {
             chan.data.fence.signal(virtio_fence);
@@ -1022,6 +1023,17 @@ impl<const Q: u16, const SIZE: usize, const IN: usize, const OUT: usize> Queue<Q
 
             Callback::FreeResourceId(id) => {
                 chan.data.resource_id.free(id.get());
+                self.mark_free(i);
+            },
+
+            Callback::FreeBacking(pages) => {
+                if done {
+                    drop(pages);
+                } else {
+                    // The host did not detach the pages, so it may still write to them. Never free them.
+                    error!("{}: the backing of a resource stays attached, leaking its {} bytes", function!(), pages.len());
+                    core::mem::forget(pages);
+                }
                 self.mark_free(i);
             },
 
@@ -1861,14 +1873,11 @@ impl GpuChannel {
 
     pub fn context_detach_resource(&self, ctx_id: NonZero<u32>, res_id: NonZero<u32>) -> Result<(), NtStatus> {
         let cmd = gpu::CmdCtxResource {
-            header: self.new_header(gpu::Command::CTX_DETACH_RESOURCE, true, Some(ctx_id), None),
+            header: self.new_header(gpu::Command::CTX_DETACH_RESOURCE, false, Some(ctx_id), None),
             resource_id: res_id.get(),
             _padding: 0,
         };
-        let resp: gpu::CtrlHeader = self.control.request_blocking(cmd, self)?;
-        map_virtio_error!(resp.check_type(gpu::Command::OK_NODATA)).inspect_err(|_|
-            warn!("{}: failed to detach resource {} from context {}", function!(), res_id.get(), ctx_id.get())
-        )
+        self.control.request_async::<_, gpu::CtrlHeader>(cmd, Callback::None)
     }
 
     // TODO: mark device as lost on any error in resource_create_blob, create_context etc
@@ -2021,6 +2030,20 @@ impl GpuChannel {
         )?;
 
         Ok(())
+    }
+
+    /// Asks the host to detach the backing `pages` of a resource. The pages are freed when the host answers, because
+    /// it can write to them until then. If the host reports an error, the pages are never freed.
+    ///
+    /// This does not wait for the answer. It is called when a device is dropped, which can happen on the queue handler
+    /// thread. That thread processes the host's answers, so it would wait for itself.
+    pub fn resource_detach_and_free_backing(&self, id: NonZero<u32>, pages: AlignedBox<[u8]>) -> Result<(), NtStatus> {
+        let cmd = gpu::ResourceDetachBacking {
+            header: self.new_header(gpu::Command::RESOURCE_DETACH_BACKING, true, None, None),
+            resource_id: id.get(),
+            _padding: 0,
+        };
+        self.control.request_async::<_, gpu::CtrlHeader>(cmd, Callback::FreeBacking(pages))
     }
 
     pub fn resource_unref(&self, id: NonZero<u32>) -> Result<(), NtStatus> {
