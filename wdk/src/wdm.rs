@@ -898,6 +898,65 @@ pub fn mm_unmap_locked_pages(mdl: &MdlOwned, addr: NonNull<u8>) {
     unsafe { MmUnmapLockedPages(addr.as_ptr() as _, mdl.0) };
 }
 
+/*
+mod process_sys {
+    use core::ffi::c_void;
+    /* Big enough for KAPC_STATE on every architecture the driver builds for
+     * (0x30 bytes on x64 and arm64), kept opaque. */
+    #[repr(C, align(16))]
+    pub struct ApcState(pub [u64; 8]);
+    unsafe extern "system" {
+        pub fn IoGetCurrentProcess() -> *mut c_void;
+        pub fn PsGetProcessExitStatus(process: *mut c_void) -> i32;
+        pub fn KeStackAttachProcess(process: *mut c_void, state: *mut ApcState);
+        pub fn KeUnstackDetachProcess(state: *mut ApcState);
+        pub fn ObfReferenceObject(object: *mut c_void) -> isize;
+        pub fn ObfDereferenceObject(object: *mut c_void) -> isize;
+    }
+}
+*/
+
+pub struct ProcessRef(PEPROCESS);
+
+unsafe impl Send for ProcessRef {}
+unsafe impl Sync for ProcessRef {}
+
+impl core::fmt::Debug for ProcessRef {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "ProcessRef({:p})", self.0)
+    }
+}
+
+impl ProcessRef {
+    pub fn current() -> Self {
+        Self(unsafe {
+            let p = IoGetCurrentProcess();
+
+            assert_irql!(<= DISPATCH_LEVEL);
+            ObfReferenceObject(p as _);
+
+            p
+        })
+    }
+
+    pub fn is_current(&self) -> bool {
+        let current = unsafe { IoGetCurrentProcess() };
+        current == self.0
+    }
+
+    pub fn is_exiting(&self) -> bool {
+        assert_irql!(<= APC_LEVEL);
+        let status = unsafe { PsGetProcessExitStatus(self.0) };
+        winresult::NtStatus::from(status) != winresult::STATUS::PENDING
+    }
+}
+
+impl Drop for ProcessRef {
+    fn drop(&mut self) {
+        unsafe { ObfDereferenceObject(self.0 as _) };
+    }
+}
+
 pub fn mm_map_io_space(addr: u64, len: u64, cache: MEMORY_CACHING_TYPE) -> Option<NonNull<u8>> {
     let addr = PHYSICAL_ADDRESS {
         QuadPart: addr as _,
