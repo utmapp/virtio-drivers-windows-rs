@@ -15,6 +15,7 @@ use alloc::{
 };
 
 use bitflags::bitflags;
+use winresult::STATUS;
 use virtio_drivers::device::gpu;
 use zerocopy::*;
 
@@ -58,6 +59,10 @@ bitflags! {
     }
 }
 
+/// What the driver built into a DMA buffer (DxgkDdiRender, DxgkDdiPresent, DxgkDdiBuildPagingBuffer), kept in the
+/// buffer's private data until its submission takes it. Only ever read from private data the driver wrote itself:
+/// user mode writes the private data of the buffers it submits (DxgkDdiSubmitCommandVirtual,
+/// DxgkDdiSubmitCommandToHwQueue), and those are told apart by their submission (Adapter::submit_command*).
 #[repr(C)]
 #[derive(Tagged, Debug)]
 #[tagged(VIRTIO_GPU_COMMAND_DMA_PRIVATE_TAG)]
@@ -104,6 +109,54 @@ impl CommandDmaPrivate {
     pub fn attach_allocation(&mut self, alloc: Arc<DeviceSpecificAllocation>, written: bool) {
         self.written.push(written);
         self.allocations.push(alloc);
+    }
+
+    /// The records the driver wrote into the private data [start, end) of a buffer it built: one for a render or a
+    /// present, and for a paging buffer one per operation which wrote commands (`paging`), up to the invalid tag
+    /// DxgkDdiBuildPagingBuffer leaves after the last. A record taken leaves the invalid tag, so a buffer submitted
+    /// again (Flags.Resubmission) finds nothing.
+    ///
+    /// # Safety
+    /// Only for the private data of a buffer the driver built (see CommandDmaPrivate), every byte of which in [start,
+    /// end) up to the last record was written by the DDI which built it.
+    pub unsafe fn built<'a>(start: *mut core::ffi::c_void, end: *mut core::ffi::c_void, paging: bool) -> &'a mut [Self] {
+        let records = start as *mut Self;
+        let room = if start.is_null() || end < start { 0 } else { (end as usize - start as usize) / size_of::<Self>() };
+        let room = if paging { room } else { room.min(1) };
+        let count = (0..room)
+            .take_while(|&i| unsafe { core::ptr::addr_of!((*records.add(i)).tag).read() } == VIRTIO_GPU_COMMAND_DMA_PRIVATE_TAG)
+            .count();
+        if count == 0 {
+            return &mut [];
+        }
+        unsafe { core::slice::from_raw_parts_mut(records, count) }
+    }
+
+    /// Takes what [start, end) holds (CommandDmaPrivate::built), the records of a paging buffer merged into one in
+    /// order: all of them, or on failure none.
+    ///
+    /// # Safety
+    /// As CommandDmaPrivate::built.
+    pub unsafe fn take_built(start: *mut core::ffi::c_void, end: *mut core::ffi::c_void, paging: bool) -> Result<Option<Self>, NtStatus> {
+        let records = unsafe { Self::built(start, end, paging) };
+        let Some((first, rest)) = records.split_first_mut() else {
+            return Ok(None);
+        };
+        let commands = rest.iter().map(|record| record.commands.len()).sum();
+        let allocations = rest.iter().map(|record| record.allocations.len()).sum();
+        if first.commands.try_reserve(commands).is_err() || first.allocations.try_reserve(allocations).is_err() {
+            return Err(NtStatus(STATUS::NO_MEMORY));
+        }
+        let mut taken = core::mem::take(first);
+        for record in rest {
+            let record = core::mem::take(record);
+            taken.commands.extend(record.commands);
+            taken.allocations.extend(record.allocations);
+            for written in record.written.iter() {
+                taken.written.push(written);
+            }
+        }
+        Ok(Some(taken))
     }
 }
 

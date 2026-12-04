@@ -41,6 +41,11 @@ impl DXGK_VIDSCHCAPS {
         unsafe { self.__bindgen_anon_1.__bindgen_anon_1.set_PreemptionAware(val as _) };
     }
 
+    #[inline]
+    pub fn set_CancelCommandAware(&mut self, val: bool) {
+        unsafe { self.__bindgen_anon_1.__bindgen_anon_1.set_CancelCommandAware(val as _) };
+    }
+
     //#[inline]
     //pub fn set_HwQueuePacketCap(&mut self, val: u8) {
     //    unsafe { self.__bindgen_anon_1.__bindgen_anon_1.set_HwQueuePacketCap(val as _) };

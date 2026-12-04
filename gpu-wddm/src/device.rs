@@ -14,7 +14,6 @@ use core::{
         Ordering,
     },
     iter::zip,
-    mem::transmute,
     fmt,
     fmt::Write,
 };
@@ -367,6 +366,12 @@ impl Device {
     pub fn present(&self, present: &mut DXGKARG_PRESENT) -> Result<(), NtStatus> {
         trace!("{}: device: {:?}, flags: {:?}", function!(), self, present.Flags);
 
+        // Its submission (Flags.Present) and DxgkDdiPatch read the private data as what was built here, which is
+        // nothing unless a blt is
+        if !present.pDmaBufferPrivateData.is_null() && present.DmaBufferPrivateDataSize as usize >= size_of::<CommandDmaPrivate>() {
+            unsafe { (present.pDmaBufferPrivateData as *mut CommandDmaPrivate).write(CommandDmaPrivate::default()) };
+        }
+
         let allocations = unsafe {
             slice_from_raw_parts(present.__bindgen_anon_1.pAllocationList, (DXGK_PRESENT_MAX_INDEX + 1) as usize)
         };
@@ -448,8 +453,7 @@ impl Device {
         let dma_priv = self.build_blt_present(present, src, dst, src_alloc, dst_alloc)?;
 
         unsafe {
-            let dma_priv_ptr = transmute::<_, *mut CommandDmaPrivate>(present.pDmaBufferPrivateData);
-            dma_priv_ptr.write(dma_priv);
+            (present.pDmaBufferPrivateData as *mut CommandDmaPrivate).write(dma_priv);
             present.pDmaBufferPrivateData = present.pDmaBufferPrivateData.byte_add(size_of::<CommandDmaPrivate>());
             present.DmaBufferPrivateDataSize -= size_of::<CommandDmaPrivate>() as u32;
         };
@@ -930,8 +934,7 @@ impl Device {
         debug!("{}: converted commands into dma: {:?}", function!(), dma_priv);
 
         unsafe {
-            let dma_priv_ptr = transmute::<_, *mut CommandDmaPrivate>(render.pDmaBufferPrivateData);
-            dma_priv_ptr.write(dma_priv);
+            (render.pDmaBufferPrivateData as *mut CommandDmaPrivate).write(dma_priv);
             render.pDmaBufferPrivateData = render.pDmaBufferPrivateData.byte_add(size_of::<CommandDmaPrivate>());
         };
 

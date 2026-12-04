@@ -68,6 +68,7 @@ use crate::adapter::{Adapter, NtStatus, Engine, ScanoutFlip};
 use crate::device::{Device, Context, HwQueue};
 use crate::allocation::Allocation;
 use crate::command::{Command, CommandDmaPrivate};
+use crate::queue::AllocationsBatch;
 use crate::virgl::*;
 use crate::process::*;
 
@@ -228,7 +229,7 @@ pub unsafe extern "C" fn driver_entry(
     initial_data.DxgkDdiQueryCurrentFence = Some(query_current_fence);
     initial_data.DxgkDdiQueryEngineStatus = Some(query_engine_status);
     initial_data.DxgkDdiResetEngine = Some(reset_engine);
-    //initial_data.DxgkDdiCancelCommand = Some(cancel_command);
+    initial_data.DxgkDdiCancelCommand = Some(cancel_command);
 
     initial_data.DxgkDdiControlInterrupt = Some(control_interrupt);
     initial_data.DxgkDdiGetScanLine = Some(get_scan_line);
@@ -888,27 +889,28 @@ unsafe extern "C" fn build_paging_buffer(adapter: HANDLE, build_paging_buffer: *
     let gpu = check_handle!(adapter: Adapter);
     let build_paging_buffer = check_arg!(mut build_paging_buffer);
 
+    //info!("{}: {:?}, priv: {:?}", function!(), build_paging_buffer.Operation, build_paging_buffer.pDmaBufferPrivateData);
+
+    // An operation which writes commands leaves its record at the private data's cursor and moves the cursor past
+    // it; any other leaves the invalid tag there. A paging submission reads records up to the first slot without
+    // one (CommandDmaPrivate::built), so it never reads what this buffer did not write, whatever size its submission
+    // gives. The room for the record is checked before the operation changes anything: DxgkDdiBuildPagingBuffer may
+    // only ask for more room.
+    let dma_priv_at = build_paging_buffer.pDmaBufferPrivateData as *mut CommandDmaPrivate;
+    let dma_priv_size = if dma_priv_at.is_null() { 0 } else { build_paging_buffer.DmaBufferPrivateDataSize as usize };
+    unsafe { end_paging_records(dma_priv_at, dma_priv_size) };
+
     if build_paging_buffer.pDmaBuffer.is_null() {
         warn!("{} ({:?}): dma buffer is null", function!(), build_paging_buffer.Operation);
         return STATUS::SUCCESS.to_u32();
     }
 
-    if (build_paging_buffer.DmaBufferPrivateDataSize as usize) < size_of::<CommandDmaPrivate>() {
-        debug!("{}: paging buffer has not enough space for private data: {} < size_of::<CommandDmaPrivate>())", function!(), build_paging_buffer.DmaBufferPrivateDataSize);
+    if dma_priv_size < size_of::<CommandDmaPrivate>() {
+        debug!("{}: paging buffer has not enough space for private data: {} < size_of::<CommandDmaPrivate>())", function!(), dma_priv_size);
         return STATUS::GRAPHICS_INSUFFICIENT_DMA_BUFFER.to_u32();
     }
 
-    //info!("{}: {:?}, priv: {:?}", function!(), build_paging_buffer.Operation, build_paging_buffer.pDmaBufferPrivateData);
-
-    let dma_priv = if let Some(dma_priv) = <CommandDmaPrivate as TaggedExt>::from_handle_silent_mut(build_paging_buffer.pDmaBufferPrivateData) {
-        dma_priv
-    } else {
-        unsafe {
-            let dma_priv_ptr = transmute::<_, *mut CommandDmaPrivate>(build_paging_buffer.pDmaBufferPrivateData);
-            dma_priv_ptr.write(CommandDmaPrivate::new());
-            &mut *dma_priv_ptr
-        }
-    };
+    let mut dma_priv = CommandDmaPrivate::new();
 
     //warn!("{}: {:?}", function!(), build_paging_buffer.Operation);
 
@@ -1158,12 +1160,25 @@ unsafe extern "C" fn build_paging_buffer(adapter: HANDLE, build_paging_buffer: *
 
     if dma_priv.commands.len() > 0 || dma_priv.allocations.len() > 0 {
         unsafe {
+            dma_priv_at.write(dma_priv);
             build_paging_buffer.pDmaBufferPrivateData = build_paging_buffer.pDmaBufferPrivateData.byte_add(size_of::<CommandDmaPrivate>());
             build_paging_buffer.DmaBufferPrivateDataSize -= size_of::<CommandDmaPrivate>() as u32;
+            end_paging_records(build_paging_buffer.pDmaBufferPrivateData as *mut CommandDmaPrivate, build_paging_buffer.DmaBufferPrivateDataSize as usize);
         }
     }
 
     result.to_u32()
+}
+
+/// Ends a paging buffer's records at its private-data cursor at, with size bytes left: the invalid tag, where
+/// CommandDmaPrivate::built stops, whenever the tag fits (a record need not).
+///
+/// # Safety
+/// at is the private-data cursor DxgkDdiBuildPagingBuffer was given, or moved on by whole records.
+unsafe fn end_paging_records(at: *mut CommandDmaPrivate, size: usize) {
+    if !at.is_null() && size >= size_of::<u64>() {
+        unsafe { core::ptr::addr_of_mut!((*at).tag).write_unaligned(VIRTIO_GPU_INVALID_TAG) };
+    }
 }
 
 /*unsafe extern "C" fn acquire_swizzling_range(adapter: HANDLE, acquire_swizzling_range: *const DXGKARG_ACQUIRESWIZZLINGRANGE) -> NTSTATUS {
@@ -1330,6 +1345,14 @@ unsafe extern "C" fn present(context: HANDLE, present: *mut DXGKARG_PRESENT) -> 
     let present = check_arg!(mut present);
     //debug!("{}: {:?}", function!(), present);
 
+    // A blt is built only on a context of the blit engine, whose buffers are either submitted or cancelled
+    // (DxgkDdiCancelCommand), so what it marks busy is always let go; the presents of hardware queues come through
+    // DxgkDdiPresentToHwQueue
+    if present.Flags.Blt() && !matches!(context.engine, Engine::Blit) {
+        error!("{}: a blt on a context of {:?}", function!(), context.engine);
+        return STATUS::INVALID_PARAMETER.to_u32();
+    }
+
     match context.device.present(present) {
         Ok(()) => STATUS::SUCCESS,
         Err(status) => {
@@ -1391,18 +1414,18 @@ unsafe extern "C" fn patch(adapter: HANDLE, patch: *const DXGKARG_PATCH) -> NTST
         return STATUS::SUCCESS.to_u32();
     }
 
-    let Some(dma_priv): Option<&mut CommandDmaPrivate> = TaggedExt::from_handle_mut(patch.pDmaBufferPrivateData) else {
-        error!("{}: invalid dma private data", function!());
-        // this probably should be an error (use check_handle)
-        return STATUS::SUCCESS.to_u32();
-    };
-
-    let cmds = &mut dma_priv.commands;
-    debug!("{}: {:?} (total {} commands to patch)", function!(), patch, cmds.len());
+    // Only buffers the driver built (DxgkDdiRender, DxgkDdiPresent, DxgkDdiBuildPagingBuffer) are patched. Their
+    // part of the private data is exact, so it holds a render's or a present's one record, or a paging buffer's
+    let records = unsafe { CommandDmaPrivate::built(
+        patch.pDmaBufferPrivateData.byte_add(patch.DmaBufferPrivateDataSubmissionStartOffset as usize),
+        patch.pDmaBufferPrivateData.byte_add(patch.DmaBufferPrivateDataSubmissionEndOffset as usize),
+        true,
+    ) };
+    debug!("{}: {:?} ({} records to patch)", function!(), patch, records.len());
 
     let allocations = slice_from_raw_parts(patch.pAllocationList, patch.AllocationListSize as _);
 
-    for cmd in cmds {
+    for cmd in records.iter_mut().flat_map(|record| record.commands.iter_mut()) {
         cmd.patch(allocations);
     }
 
@@ -1644,13 +1667,36 @@ unsafe extern "C" fn preempt_command(adapter: HANDLE, preempt_command: *const DX
     STATUS::SUCCESS.to_u32()
 }
 
-/*
-unsafe extern "C" fn cancel_command(adapter: HANDLE, cancel_command: *const DXGKARG_CANCELCOMMAND) -> NTSTATUS {
-    error!("{}: not implemented", function!());
+/// A DMA buffer which dxgkrnl drops before it is submitted (its device went into an error state, after a TDR say):
+/// what it was built with is let go, its allocations released as of work which never ran. Any status but success
+/// is a bugcheck (0x119).
+unsafe extern "C" fn cancel_command(_adapter: HANDLE, cancel_command: *const DXGKARG_CANCELCOMMAND) -> NTSTATUS {
+    let Some(cancel_command) = (unsafe { cancel_command.as_ref() }) else {
+        return STATUS::SUCCESS.to_u32();
+    };
+    // DXGKARG_CANCELCOMMAND has no flags to tell the driver's buffers from user mode's, so only a context's own kind
+    // does: the blit engine is the one without a GPU virtual address space (Engine::fill_metadata), user mode cannot
+    // submit to its contexts, and what they run is built by DxgkDdiRender and DxgkDdiPresent, which mark allocations
+    // busy. On any other context the private data may be user mode's (DxgkDdiSubmitCommandVirtual), and what the
+    // driver builds there is paging buffers, whose records hold no allocations.
+    let Some(context) = <Context as TaggedExt>::from_handle_silent(cancel_command.hContext) else {
+        return STATUS::SUCCESS.to_u32();
+    };
+    if !matches!(context.engine, Engine::Blit) || cancel_command.pDmaBufferPrivateData.is_null() {
+        return STATUS::SUCCESS.to_u32();
+    }
+    let taken = unsafe { CommandDmaPrivate::take_built(
+        cancel_command.pDmaBufferPrivateData.byte_add(cancel_command.DmaBufferPrivateDataSubmissionStartOffset as usize),
+        cancel_command.pDmaBufferPrivateData.byte_add(cancel_command.DmaBufferPrivateDataSubmissionEndOffset as usize),
+        false,
+    ) };
+    if let Ok(Some(CommandDmaPrivate { allocations, written, .. })) = taken {
+        debug!("{}: {} allocations let go", function!(), allocations.len());
+        AllocationsBatch::new(allocations, written).unsent();
+    }
 
-    STATUS::NOT_IMPLEMENTED.to_u32()
+    STATUS::SUCCESS.to_u32()
 }
-*/
 
 unsafe extern "C" fn query_current_fence(adapter: HANDLE, current_fence: *mut DXGKARG_QUERYCURRENTFENCE) -> NTSTATUS {
     //info!("{}", function!());

@@ -1934,6 +1934,8 @@ impl Adapter {
                 driver_caps.SupportDirectFlip = true as _;
                 driver_caps.SchedulingCaps.set_MultiEngineAware(true);
                 driver_caps.SchedulingCaps.set_PreemptionAware(true);
+                // DxgkDdiCancelCommand: what a DMA buffer dropped before its submission was built with is let go
+                driver_caps.SchedulingCaps.set_CancelCommandAware(true);
                 // TODO: 15 seems to be the max as this is u4
                 //driver_caps.SchedulingCaps.set_HwQueuePacketCap(0);
 
@@ -2465,7 +2467,7 @@ impl Adapter {
 
         // Paging buffers are special because there could be multiple commands written into the same buffer
         // I don't see a good (and safe) way of avoiding this monstrosity (yet)
-        let priv_ptr = if submit_command.DmaBufferPrivateDataSize == 0
+        if submit_command.DmaBufferPrivateDataSize == 0
                 || (submit_command.DmaBufferPrivateDataSubmissionStartOffset == submit_command.DmaBufferPrivateDataSubmissionEndOffset && !submit_command.Flags.Paging())
                 || (submit_command.DmaBufferSubmissionStartOffset == submit_command.DmaBufferSubmissionEndOffset && submit_command.Flags.Paging())
         {
@@ -2478,15 +2480,25 @@ impl Adapter {
             chan.submit_command(engine, fence, &Command::nop(), None)?;
 
             return Ok(())
-        } else {
-            submit_command.pDmaBufferPrivateData
-            //unsafe {
-            //    submit_command.pDmaBufferPrivateData.byte_add(submit_command.DmaBufferPrivateDataSubmissionStartOffset as _)
-            //}
-        };
+        }
 
-        let (commands, allocations, written) = if let Some(dma_priv) = <CommandDmaPrivate as TaggedExt>::from_handle_silent_mut(priv_ptr) {
-            let CommandDmaPrivate {commands, allocations, written, ..} = core::mem::take(dma_priv);
+        // Only the driver writes the private data of a buffer submitted here: user mode cannot submit to a physical
+        // context, so its buffers are those of DxgkDdiRender, DxgkDdiPresent and DxgkDdiBuildPagingBuffer
+        let taken = match unsafe { CommandDmaPrivate::take_built(
+            submit_command.pDmaBufferPrivateData.byte_add(submit_command.DmaBufferPrivateDataSubmissionStartOffset as usize),
+            submit_command.pDmaBufferPrivateData.byte_add(submit_command.DmaBufferPrivateDataSubmissionEndOffset as usize),
+            submit_command.Flags.Paging(),
+        ) } {
+            Ok(taken) => taken,
+            Err(e) => {
+                // The submission's fence must still complete, or the engine waits for it until a TDR
+                error!("{}: paging records could not be taken ({:?}); submitting a nop", function!(), e);
+                chan.submit_command(engine, fence, &Command::nop(), None)?;
+                return Ok(())
+            }
+        };
+        let (commands, allocations, written) = if let Some(dma_priv) = taken {
+            let CommandDmaPrivate {commands, allocations, written, ..} = dma_priv;
             (commands, allocations, written)
         } else {
             if !submit_command.Flags.Paging() {
@@ -2579,13 +2591,45 @@ impl Adapter {
             debug!("{}: engine {:?} max simultaneously running commands: {}", function!(), engine, simultaneously_running_commands);
         }
 
-        // Userspace can ask for RedirectedPresent and NullRendering itself (D3DKMT_SUBMITCOMMANDFLAGS)
+        // Whose private data this is, the flags say, and nothing else (not the context, which user mode may create on
+        // any node of the GPU virtual address space, the paging node included): a paging buffer
+        // (DxgkDdiBuildPagingBuffer) or a present (DxgkDdiPresent) the driver built, or else a buffer user mode
+        // submits itself, whose private data user mode wrote (SubmitCommandCb) and which is only ever read as a
+        // SubmitCommand, which is validated. RedirectedPresent and NullRendering are what user mode asks for, so a
+        // submission with either is user mode's whatever else is set.
         let flags = &submit_command.Flags;
-        let kernel_submission = (flags.Paging() || flags.Present()) && !flags.RedirectedPresent() && !flags.NullRendering();
-
-        let (commands, allocations, written) = if kernel_submission && let Some(dma_priv) = <CommandDmaPrivate as TaggedExt>::from_handle_silent_mut(submit_command.pDmaBufferPrivateData) {
-            let CommandDmaPrivate {commands, allocations, written, ..} = core::mem::take(dma_priv);
-            (commands, allocations, written)
+        let user = flags.RedirectedPresent() || flags.NullRendering();
+        if flags.Present() && !flags.Paging() && !user {
+            // DxgkDdiPresent builds a blt only on the blit engine, which has no GPU virtual address space, so a
+            // present submitted here carries nothing to send, and its private data is not read at all
+            debug!("{}: present with nothing to send {:?}", function!(), submit_command);
+            chan.submit_command(engine, fence, &Command::nop(), None)?;
+            return Ok(())
+        }
+        let built = flags.Paging() && !user;
+        let (commands, allocations, written) = if built {
+            match unsafe { CommandDmaPrivate::take_built(
+                submit_command.pDmaBufferPrivateData,
+                submit_command.pDmaBufferPrivateData.byte_add(submit_command.DmaBufferPrivateDataSize as usize),
+                flags.Paging(),
+            ) } {
+                Ok(Some(dma_priv)) => {
+                    let CommandDmaPrivate {commands, allocations, written, ..} = dma_priv;
+                    (commands, allocations, written)
+                },
+                Ok(None) => {
+                    // A paging buffer may have nothing to send
+                    debug!("{}: empty dma private data for submit {:?}", function!(), submit_command);
+                    chan.submit_command(engine, fence, &Command::nop(), None)?;
+                    return Ok(())
+                },
+                Err(e) => {
+                    // The submission's fence must still complete, or the engine waits for it until a TDR
+                    error!("{}: paging records could not be taken ({:?}); submitting a nop", function!(), e);
+                    chan.submit_command(engine, fence, &Command::nop(), None)?;
+                    return Ok(())
+                },
+            }
         } else if let Some(submit_usermode) = <SubmitCommand as TaggedExt>::from_handle_silent(submit_command.pDmaBufferPrivateData) {
             let priv_size = submit_command.DmaBufferUmdPrivateDataSize as usize;
 
@@ -2672,18 +2716,8 @@ impl Adapter {
             }
         } else {
             let tag = Tag::from_handle(submit_command.pDmaBufferPrivateData);
-
-            if !kernel_submission {
-                error!("{}: invalid dma private data for userspace submision {:?}: {:?}", function!(), submit_command, tag);
-                return Err(NtStatus(STATUS::INVALID_PARAMETER));
-            } else if submit_command.Flags.Paging() {
-                debug!("{}: invalid dma private data for submit {:?}: {:?}", function!(), submit_command, tag);
-            } else {
-                error!("{}: invalid dma private data for submit {:?}: {:?}", function!(), submit_command, tag);
-            }
-
-            chan.submit_command(engine, fence, &Command::nop(), None)?;
-            return Ok(())
+            error!("{}: invalid dma private data for userspace submission {:?}: {:?}", function!(), submit_command, tag);
+            return Err(NtStatus(STATUS::INVALID_PARAMETER));
         };
 
         trace!("{}: total {} commands: {:?}, allocations: {:?}", function!(), commands.len(), commands, allocations);
