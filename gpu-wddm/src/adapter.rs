@@ -2231,6 +2231,15 @@ impl Adapter {
                 Ok(())
             },
 
+            ESCAPE_SHMEM_INFO_TAG => {
+                let shmem_info = check_buffer_size!(escape.pPrivateDriverData, escape.PrivateDriverDataSize, ShmemInfo)?;
+                let (total, used, largest) = state.queue_handler.chan.shmem_usage();
+                shmem_info.total_bytes = total;
+                shmem_info.used_bytes = used;
+                shmem_info.largest_free_bytes = largest;
+                Ok(())
+            },
+
             ESCAPE_CONTEXT_INIT_TAG => {
                 let context_init = check_buffer_size!(escape.pPrivateDriverData, escape.PrivateDriverDataSize, ContextInit)?;
                 trace!("{}: context init: {:?}, device: {:?}, context: {:?}", function!(), context_init, escape.hDevice, escape.hContext);

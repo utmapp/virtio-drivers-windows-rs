@@ -43,6 +43,7 @@ pub const ESCAPE_RESOURCE_INFO_TAG:   u64 = u64::from_ne_bytes(*b"VESCRINF");
 pub const ESCAPE_RESOURCE_BUSY_TAG:   u64 = u64::from_ne_bytes(*b"VESCRBUS");
 pub const ESCAPE_BLOB_INFO_SET_TAG:   u64 = u64::from_ne_bytes(*b"VESCBLOB");
 pub const ESCAPE_BLOB_MAP_TAG:        u64 = u64::from_ne_bytes(*b"VESCMAPB");
+pub const ESCAPE_SHMEM_INFO_TAG:      u64 = u64::from_ne_bytes(*b"VESCSHMI");
 pub const ESCAPE_CONTEXT_INIT_TAG:    u64 = u64::from_ne_bytes(*b"VESCCTXI");
 pub const ESCAPE_BLIT_INIT_TAG:       u64 = u64::from_ne_bytes(*b"VESCBLIT");
 pub const ESCAPE_EXEC_BUF_TAG:        u64 = u64::from_ne_bytes(*b"VESCEXEC");
@@ -64,6 +65,7 @@ fn main() {
     println!("pub const ESCAPE_CONTEXT_INIT_TAG:    u64 = 0x{ESCAPE_CONTEXT_INIT_TAG:X}u64;");
     println!("pub const ESCAPE_BLIT_INIT_TAG:       u64 = 0x{ESCAPE_BLIT_INIT_TAG:X}u64;");
     println!("pub const ESCAPE_BLOB_MAP_TAG:        u64 = 0x{ESCAPE_BLOB_MAP_TAG:X}u64;");
+    println!("pub const ESCAPE_SHMEM_INFO_TAG:      u64 = 0x{ESCAPE_SHMEM_INFO_TAG:X}u64;");
     println!("pub const ESCAPE_CONTEXT_INIT_TAG:    u64 = 0x{ESCAPE_CONTEXT_INIT_TAG:X}u64;");
     println!("pub const ESCAPE_BLIT_INIT_TAG:       u64 = 0x{ESCAPE_BLIT_INIT_TAG:X}u64;");
     println!("pub const ESCAPE_EXEC_BUF_TAG:        u64 = 0x{ESCAPE_EXEC_BUF_TAG:X}u64;");
@@ -87,6 +89,7 @@ pub const ESCAPE_RESOURCE_INFO_TAG:   u64 = 0x464E495243534556u64;
 pub const ESCAPE_RESOURCE_BUSY_TAG:   u64 = 0x5355425243534556u64;
 //pub const ESCAPE_BLOB_INFO_SET_TAG:   u64 = 0x424F4C4243534556u64;
 pub const ESCAPE_BLOB_MAP_TAG:        u64 = 0x4250414D43534556u64;
+pub const ESCAPE_SHMEM_INFO_TAG:      u64 = 0x494D485343534556u64;
 pub const ESCAPE_CONTEXT_INIT_TAG:    u64 = 0x4958544343534556u64;
 //pub const ESCAPE_BLIT_INIT_TAG:       u64 = 0x54494C4243534556u64;
 pub const ESCAPE_EXEC_BUF_TAG:        u64 = 0x4345584543534556u64;
@@ -561,6 +564,25 @@ pub struct BlobMap {
     pub ptr: Pointer64<u8>,
 }
 
+/// The hostmem window blobs are mapped into: what a user-mode driver needs
+/// to keep clear of its end.
+#[repr(C, packed)]
+#[derive(Debug, Copy, Clone, Tagged)]
+#[tagged(ESCAPE_SHMEM_INFO_TAG)]
+pub struct ShmemInfo {
+    pub tag: u64,
+
+    /// The window's size, in bytes.
+    pub total_bytes: u64,
+    /// The bytes mapped blobs hold in it.
+    pub used_bytes: u64,
+    /// The largest run of free bytes one map could still take.
+    pub largest_free_bytes: u64,
+}
+
+// Mesa's virtio_wddm_neptune_uapi.h is written by hand from this and asserts the same size
+const _: () = assert!(core::mem::size_of::<ShmemInfo>() == 32);
+
 #[repr(C, packed)]
 #[derive(Debug, Copy, Clone, Tagged)]
 #[tagged(ESCAPE_EXEC_BUF_TAG)]
@@ -606,6 +628,7 @@ pub union Escape {
     pub blob_map: BlobMap,
     pub exec_buf: ExecBuffer,
     //pub res_atta: ResourceAttachContext,
+    pub shmem_info: ShmemInfo,
 }
 
 impl Escape {

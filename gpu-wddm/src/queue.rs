@@ -1743,6 +1743,17 @@ impl GpuChannel {
         (phys, size)
     }
 
+    /// The window blobs are mapped into, in bytes: its size, what mapped blobs
+    /// hold, and the largest run one map could still take.  An unmapped blob's
+    /// pages count as held until the host has answered its unmap.
+    pub fn shmem_usage(&self) -> (u64, u64, u64) {
+        let page = PAGE_SIZE as u64;
+        let total = self.data.shmem.length / page * page;
+        let report = self.data.offset_allocator.lock().storage_report();
+        let free = report.total_free_space as u64 * page;
+        (total, total.saturating_sub(free), report.largest_free_region as u64 * page)
+    }
+
     pub fn dxgk_interface(&self) -> &DxgkInterface {
         &self.data.interface
     }

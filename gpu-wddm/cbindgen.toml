@@ -15,7 +15,7 @@ bitflags = true
 
 [export]
 include=["AdapterInfo", "CreateAllocation", "CreateResource", "Capset", "ContextInit", "ResourceInfo", "BlobMap", "ExecBuffer", "CommandHeader", "CommandMapBlob", "CommandTransfer", "SubmitCommand"]
-exclude=["MapAperture", "UnmapAperture", "ESCAPE_RESOURCE_BUSY_TAG"]
+exclude=["MapAperture", "UnmapAperture", "ESCAPE_RESOURCE_BUSY_TAG", "ESCAPE_SHMEM_INFO_TAG"]
 prefix = "VIRTIO_WDDM_"
 renaming_overrides_prefixing = true
 
