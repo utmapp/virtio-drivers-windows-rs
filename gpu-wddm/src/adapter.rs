@@ -1830,7 +1830,8 @@ impl Adapter {
 
         let mut system_display_resolution = None;
         for scanout in 0..(num_scanouts as usize) {
-            let edid = chan.get_edid(scanout as _)?;
+            let mut edid = chan.get_edid(scanout as _)?;
+            normalize_host_edid(&mut edid);
             let preferred_resolution = map_virtio_error!(edid.preferred_resolution())?;
             if scanout == 0 {
                 system_display_resolution = Some(preferred_resolution);

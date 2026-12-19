@@ -974,6 +974,73 @@ pub fn check_vidpn_source_mode(source_mode: &D3DKMDT_VIDPN_SOURCE_MODE) -> Resul
 
 pub const REFRESH_RATE_60HZ: (u32, u32) = (148500000, 2475000);
 
+/// Makes the host's EDID the same whatever the size of its window.
+///
+/// The host generates its EDID for the window as it is when the EDID is read: the image size,
+/// the preferred timing and, for a size too large for a detailed timing descriptor, a DisplayID
+/// extension in its place. Windows keeps a monitor's resolution and scaling under a key that
+/// includes the EDID's checksum, so a start at another window size was a new monitor, with
+/// neither. And Windows derives the scaling it recommends from the image size and the current
+/// mode, so with the image size of one window the scaling followed every resize.
+///
+/// The preferred timing becomes a fixed 1024x768, the display descriptors follow it, the
+/// extensions from the DisplayID block on go, and the image size is left undefined. The driver's
+/// modes take the host's size from the display info, not from here.
+pub fn normalize_host_edid(edid: &mut gpu::Edid) {
+    const BLOCK: usize = 128;
+    const DESCRIPTORS: usize = 54;
+    const DESCRIPTOR: usize = 18;
+    const IMAGE_SIZE: usize = 21;
+    const EXTENSIONS: usize = 126;
+    const CHECKSUM: usize = 127;
+    const DISPLAYID: u8 = 0x70;
+    const DUMMY_TAG: u8 = 0x10;
+    // 1024x768 at 60 Hz (VESA DMT), with no image size
+    const PREFERRED: [u8; DESCRIPTOR] = [
+        0x64, 0x19, 0x00, 0x40, 0x41, 0x00, 0x26, 0x30, 0x18, 0x88, 0x36, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,
+    ];
+    const DUMMY: [u8; DESCRIPTOR] = [0x00, 0x00, 0x00, DUMMY_TAG, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+
+    let size = (edid.size as usize).min(edid.data.len());
+    if size < BLOCK {
+        return;
+    }
+
+    // The preferred timing, then the display descriptors (range limits, name, ...) in their
+    // order, whichever slots the host put them in
+    let mut descriptors = [DUMMY; 4];
+    descriptors[0] = PREFERRED;
+    let mut count = 1;
+    for i in 0..4 {
+        let descriptor = &edid.data[DESCRIPTORS + i * DESCRIPTOR..][..DESCRIPTOR];
+        let is_timing = descriptor[0] != 0 || descriptor[1] != 0;
+        if !is_timing && descriptor[3] != DUMMY_TAG && count < 4 {
+            descriptors[count].copy_from_slice(descriptor);
+            count += 1;
+        }
+    }
+    for (i, descriptor) in descriptors.iter().enumerate() {
+        edid.data[DESCRIPTORS + i * DESCRIPTOR..][..DESCRIPTOR].copy_from_slice(descriptor);
+    }
+
+    let mut extensions = edid.data[EXTENSIONS] as usize;
+    for block in 1..=extensions {
+        if (block + 1) * BLOCK > size || edid.data[block * BLOCK] == DISPLAYID {
+            extensions = block - 1;
+            break;
+        }
+    }
+    edid.data[EXTENSIONS] = extensions as u8;
+    edid.size = ((extensions + 1) * BLOCK) as u32;
+
+    edid.data[IMAGE_SIZE] = 0;
+    edid.data[IMAGE_SIZE + 1] = 0;
+
+    edid.data[CHECKSUM] = 0;
+    let sum = edid.data[..BLOCK].iter().fold(0u8, |sum, &b| sum.wrapping_add(b));
+    edid.data[CHECKSUM] = 0u8.wrapping_sub(sum);
+}
+
 /// Every resolution is a source mode in each of these formats. DXGI builds
 /// IDXGIOutput::GetDisplayModeList() from the source modes: A8R8G8B8 gives the list for
 /// B8G8R8A8_UNORM and its sRGB format, A8B8G8R8 the one for R8G8B8A8_UNORM and its sRGB format.
