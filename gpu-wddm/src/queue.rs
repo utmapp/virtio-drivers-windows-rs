@@ -1450,6 +1450,9 @@ impl FenceSubmission {
     }
 }
 
+/// VIRTIO_GPU_EVENT_DISPLAY of the config's events_read and events_clear.
+const VIRTIO_GPU_EVENT_DISPLAY: u32 = 1 << 0;
+
 bitflags! {
     #[repr(transparent)]
     #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -1498,6 +1501,10 @@ struct GpuData {
     fence_submissions: SpinMutex<SmallVec<[FenceSubmission; 16]>>,
 
     engines: [EngineState; Engine::TOTAL_COUNT as usize],
+
+    /// Set when the host has had a display event, for the display worker: the handler thread,
+    /// which answers the requests the worker makes, cannot wait for one itself.
+    display_changed: SyncEvent,
 }
 
 impl GpuData {
@@ -1526,6 +1533,7 @@ impl GpuData {
                 suspend_queue: SegQueue::new(),
             }),
             fence_submissions: SpinMutex::new(SmallVec::new()),
+            display_changed: SyncEvent::new()?,
         }? NtStatus)
     }
 
@@ -1723,6 +1731,10 @@ pub struct GpuChannel {
 }
 
 impl GpuChannel {
+    pub fn display_changed(&self) -> &SyncEvent {
+        &self.data.display_changed
+    }
+
     pub fn next_resource_id(&self) -> Option<NonZero<u32>> {
         self.data.resource_id.next().map(NonZero::new).flatten()
     }
@@ -2743,8 +2755,8 @@ impl QueueHandler {
                     self.cursor.handle_requests(&mut self.pci_transport);
                 },
                 events.config_irq => {
-                    // TODO
-                    //info!("- new config change");
+                    // Also set by kick(), so there need not be an event at all
+                    Self::acknowledge_display_event(&mut self.pci_transport, &chan);
                 },
                 events.stop => {
                     info!("- stopping thread");
@@ -2772,6 +2784,29 @@ impl QueueHandler {
             }
             //trace!("- waiting for next message");
         }
+    }
+
+    /// Clears a display event of the host and wakes the display worker. The event is cleared
+    /// before the worker asks for the display info, so one that comes after the answer was made
+    /// is another event, not lost.
+    fn acknowledge_display_event(pci_transport: &mut PciTransport, chan: &GpuChannel) {
+        let events = match read_config!(*pci_transport, gpu::Config, events_read) {
+            Ok(events) => events,
+            Err(e) => {
+                error!("{}: failed to read the device's events: {:?}", function!(), e);
+                return;
+            },
+        };
+
+        if events & VIRTIO_GPU_EVENT_DISPLAY == 0 {
+            return;
+        }
+
+        if let Err(e) = write_config!(*pci_transport, gpu::Config, events_clear, VIRTIO_GPU_EVENT_DISPLAY) {
+            error!("{}: failed to clear the display event: {:?}", function!(), e);
+        }
+
+        chan.display_changed().set();
     }
 
     pub fn start_handler_thread(&mut self) -> Result<(), NtStatus> {

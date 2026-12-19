@@ -98,6 +98,8 @@ use crate::device::*;
 use crate::command::*;
 use crate::allocation::*;
 use crate::vidpn::*;
+use crate::display::{DisplayWorker, HostDisplay, HostRequest};
+use crate::display_uapi::*;
 use crate::process::*;
 use crate::atomic_weak::AtomicWeak;
 use crate::virgl::VirglResourceLayout;
@@ -890,6 +892,35 @@ impl DxgkInterface {
         Ok(VidPnInterface::new(handle, interface))
     }
 
+    /// Adds a mode to the source mode set of the monitor on `target`. dxgkrnl builds that set
+    /// from RecommendMonitorModes once, when the monitor arrives, and takes no target mode outside
+    /// it, so a size the host asks for later has to be added.
+    pub fn add_monitor_source_mode(&self, target: D3DDDI_VIDEO_PRESENT_TARGET_ID, mode: &MonitorMode) -> Result<(), NtStatus> {
+        let mut monitor: *const DXGK_MONITOR_INTERFACE = null_mut();
+        dxgk_call_status!(<= PASSIVE_LEVEL | self.DxgkCbQueryMonitorInterface(DXGK_MONITOR_INTERFACE_VERSION::DXGK_MONITOR_INTERFACE_VERSION_V1, &mut monitor as *mut _))?;
+        let monitor = unsafe { monitor.as_ref() }.ok_or(STATUS::UNSUCCESSFUL)?;
+        let (Some(acquire), Some(release)) = (monitor.pfnAcquireMonitorSourceModeSet, monitor.pfnReleaseMonitorSourceModeSet) else {
+            return Err(NtStatus(STATUS::NOT_SUPPORTED));
+        };
+
+        let adapter = unsafe { (*self.interface.get()).DeviceHandle };
+        let mut set: D3DKMDT_HMONITORSOURCEMODESET = null_mut();
+        let mut set_interface: *const DXGK_MONITORSOURCEMODESET_INTERFACE = null_mut();
+        wdm_call_status!(<= PASSIVE_LEVEL | acquire(adapter, target, &mut set as *mut _, &mut set_interface as *mut _))?;
+
+        let mode_set = MonitorSourceModeSetInterface::new(set, set_interface);
+        let result = mode_set.create_new_mode_info_autorelease().and_then(|mut mode_info| {
+            mode.fill_monitor_source_mode(&mut mode_info, false);
+            mode_set.add_mode_autorelease(mode_info)
+        });
+
+        let _ = wdm_call_status!(<= PASSIVE_LEVEL | release(adapter, set)).inspect_err(|e|
+            error!("{}: failed to release the source mode set of target {}: {:?}", function!(), target, e)
+        );
+
+        result
+    }
+
     pub fn acquire_post_display_ownership(&self) -> Result<DXGK_DISPLAY_INFORMATION, NtStatus> {
         trace!("{}", function!());
         let mut display_info = unsafe { zeroed() };
@@ -1111,6 +1142,10 @@ struct AdapterState {
 
     max_simultaneously_running_commands: [AtomicU32; Engine::TOTAL_COUNT as usize],
 
+    // Before the queue handler, which answers its requests: fields drop in order
+    display_worker: Option<DisplayWorker>,
+    display: Option<Arc<HostDisplay>>,
+
     queue_handler: QueueHandler,
 
     system_display_info: Option<DXGK_DISPLAY_INFORMATION>,
@@ -1120,6 +1155,10 @@ struct AdapterState {
 }
 
 impl AdapterState {
+    fn host_request(&self, scanout: usize) -> Option<HostRequest> {
+        self.display.as_ref()?.request(scanout)
+    }
+
     fn get_drm_context_type(&self) -> DrmContext {
         if !self.supported_capsets.contains(CapsetId::Drm.into()) {
             return DrmContext::None
@@ -1664,6 +1703,8 @@ impl Adapter {
             capset_info <- init_array_from_fn(|_| (CapsetVersionInfo::None, None)),
             queue_handler <- QueueHandler::new(pci_transport, pci_root.configuration_access, *negotiated_features, shmem),
             max_simultaneously_running_commands <- init_array_from_fn(|_| AtomicU32::new(0)),
+            display_worker: None,
+            display: None,
             system_display_info: None,
             empty_cursor: None,
             outputs <- init_array_from_fn(|_| None),
@@ -1804,6 +1845,12 @@ impl Adapter {
             flipq[scanout] = Some(info.flipq.clone());
             state.outputs[scanout] = Some(info);
         }
+
+        let display = HostDisplay::new(chan.clone(), num_scanouts, &display_modes, |scanout| {
+            state.outputs.get(scanout)?.as_ref().map(|output| output.modes[0])
+        })?;
+        state.display_worker = Some(DisplayWorker::start(display.clone())?);
+        state.display = Some(display);
 
         state.empty_cursor = Some(Cursor::try_new(&chan, 64, 64, 0, 0, 0, 0)?);
 
@@ -2233,6 +2280,13 @@ impl Adapter {
                 Ok(())
             },
 
+            ESCAPE_DISPLAY_TAG => {
+                let display_escape = check_buffer_size!(escape.pPrivateDriverData, escape.PrivateDriverDataSize, DisplayEscape)?;
+                let display = state.display.as_ref().ok_or(STATUS::NOT_SUPPORTED)?;
+                let device = <Device as TaggedExt>::from_arc_handle_clone(escape.hDevice);
+                display.escape(display_escape, device)
+            },
+
             ESCAPE_SHMEM_INFO_TAG => {
                 let shmem_info = check_buffer_size!(escape.pPrivateDriverData, escape.PrivateDriverDataSize, ShmemInfo)?;
                 let (total, used, largest) = state.queue_handler.chan.shmem_usage();
@@ -2326,6 +2380,10 @@ impl Adapter {
         } else {
             Ok(())
         };
+        // While the queue handler still answers the display info it may be waiting for
+        if let Some(state) = self.state.as_mut() {
+            drop(state.display_worker.take());
+        }
         // take would overflow the stack lol, safe language btw
         self.state.clear();
 
@@ -3331,7 +3389,7 @@ impl Adapter {
         }
 
         let modes = match &state.outputs[scanout] {
-            Some(info) => info.modes.iter(),
+            Some(info) => info.modes(state.host_request(scanout)),
             None => {
                 error!("{}: no modes for scanout {}", function!(), scanout);
                 return Err(NtStatus(STATUS::GRAPHICS_CHILD_DESCRIPTOR_NOT_SUPPORTED));
@@ -3339,23 +3397,9 @@ impl Adapter {
         };
 
         let mode_interface = MonitorSourceModeSetInterface::new(recommend_monitor_modes.hMonitorSourceModeSet, recommend_monitor_modes.pMonitorSourceModeSetInterface);
-        for (i, mode) in modes.enumerate() {
+        for (i, mode) in modes.iter().enumerate() {
             let mut mode_info = mode_interface.create_new_mode_info_autorelease().inspect_err(|e| error!("{}: failed to create mode info: {:?}", function!(), e))?;
-
-            mode.fill_video_signal_info(&mut mode_info.VideoSignalInfo);
-
-            mode_info.Origin = D3DKMDT_MONITOR_CAPABILITIES_ORIGIN::D3DKMDT_MCO_DRIVER;
-            mode_info.ColorBasis = D3DKMDT_COLOR_BASIS::D3DKMDT_CB_SRGB;
-            mode_info.ColorCoeffDynamicRanges.FirstChannel = 8;
-            mode_info.ColorCoeffDynamicRanges.SecondChannel = 8;
-            mode_info.ColorCoeffDynamicRanges.ThirdChannel = 8;
-            mode_info.ColorCoeffDynamicRanges.FourthChannel = 8;
-            mode_info.Preference = if i == 0 {
-                D3DKMDT_MODE_PREFERENCE::D3DKMDT_MP_PREFERRED
-            } else {
-                D3DKMDT_MODE_PREFERENCE::D3DKMDT_MP_NOTPREFERRED
-            };
-
+            mode.fill_monitor_source_mode(&mut mode_info, i == 0);
             mode_interface.add_mode_autorelease(mode_info)?;
         }
 
@@ -3579,12 +3623,9 @@ impl Adapter {
             targets.push(target);
             let output = state.outputs[target as usize].as_mut().ok_or(STATUS::GRAPHICS_INVALID_VIDEO_PRESENT_TARGET)?;
 
-            let Some(current_mode) = output.modes.iter().position(|mode| mode.width == width && mode.height == height) else {
-                error!("{}: mode {}x{} does not exist on target {}", function!(), width, height, target);
-                return Err(NtStatus(STATUS::GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE));
-            };
-
-            output.current_mode = Some(current_mode);
+            // Not checked against the target's modes: the host may have asked for another size
+            // since the OS enumerated them, and the mode it pinned stays a mode of the monitor
+            output.current_mode = Some(MonitorMode { width, height });
         }
 
         state.source_target_map[commit.AffectedVidPnSourceId as usize] = targets;
@@ -3613,6 +3654,7 @@ impl Adapter {
             debug!("{}: source {} -> target {} ", function!(), path.VidPnSourceId, path.VidPnTargetId);
 
             let output = state.outputs[path.VidPnTargetId as usize].as_ref().ok_or(STATUS::GRAPHICS_INVALID_VIDEO_PRESENT_TARGET)?;
+            let modes = output.modes(state.host_request(path.VidPnTargetId as usize));
 
             let target_mode_set = vidpn.acquire_target_mode_set_autorelease(path.VidPnTargetId).inspect_err(|e|
                 error!("{}: failed to acquire target mode set for target {}: {:?}", function!(), path.VidPnTargetId, e)
@@ -3645,7 +3687,7 @@ impl Adapter {
                     // All A8R8G8B8 modes first: the desktop, GDI and the boot display assume it,
                     // and with no recommended VidPN the OS takes what comes first
                     for format in SOURCE_MODE_FORMATS {
-                        for mode in output.modes.iter().filter(|m| pinned_target_resolution.is_none_or(|t| t == Some((m.width, m.height)))) {
+                        for mode in modes.iter().filter(|m| pinned_target_resolution.is_none_or(|t| t == Some((m.width, m.height)))) {
                             debug!("{}: creating new mode: {:?} {:?}", function!(), mode, format);
 
                             let mut mode_info = source_mode_set.create_new_mode_info_autorelease()?;
@@ -3676,7 +3718,7 @@ impl Adapter {
 
                     let target_mode_set = vidpn.create_new_target_mode_set_autorelease(path.VidPnTargetId)?;
 
-                    for (i, mode) in output.modes.iter().enumerate().filter(|(_, m)| pinned_source_resolution.is_none_or(|s| s == Some((m.width, m.height)))) {
+                    for (i, mode) in modes.iter().enumerate().filter(|(_, m)| pinned_source_resolution.is_none_or(|s| s == Some((m.width, m.height)))) {
                         let mut mode_info = target_mode_set.create_new_mode_info_autorelease()?;
 
                         mode.fill_video_signal_info(&mut mode_info.VideoSignalInfo);

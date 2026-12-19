@@ -58,6 +58,8 @@ mod allocation;
 mod command;
 mod virgl;
 mod vidpn;
+mod display;
+mod display_uapi;
 mod process;
 
 // TODO: update tag to invalid for all tagged structs on drop

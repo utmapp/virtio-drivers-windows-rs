@@ -39,6 +39,7 @@ use crate::adapter::*;
 use crate::queue::*;
 use crate::atomic_weak::AtomicWeak;
 use crate::*;
+use crate::display::HostRequest;
 
 use virtio_drivers::{
     BufferDirection,
@@ -48,6 +49,7 @@ use virtio_drivers::{
 use ::spin::mutex;
 use zerocopy::*;
 use crossbeam_queue::*;
+use smallvec::SmallVec;
 
 pub struct VidPnInterface(D3DKMDT_HVIDPN, *const DXGK_VIDPN_INTERFACE);
 
@@ -982,7 +984,7 @@ pub const SOURCE_MODE_FORMATS: [D3DDDIFORMAT; 2] = [
     D3DDDIFORMAT::D3DDDIFMT_A8B8G8R8,
 ];
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MonitorMode {
     pub width: u32,
     pub height: u32,
@@ -1006,6 +1008,22 @@ impl MonitorMode {
             info.PixelRate = !1;
         }
         info.__bindgen_anon_1.ScanLineOrdering = D3DDDI_VIDEO_SIGNAL_SCANLINE_ORDERING::D3DDDI_VSSLO_PROGRESSIVE;
+    }
+
+    pub fn fill_monitor_source_mode(&self, info: &mut D3DKMDT_MONITOR_SOURCE_MODE, preferred: bool) {
+        self.fill_video_signal_info(&mut info.VideoSignalInfo);
+
+        info.Origin = D3DKMDT_MONITOR_CAPABILITIES_ORIGIN::D3DKMDT_MCO_DRIVER;
+        info.ColorBasis = D3DKMDT_COLOR_BASIS::D3DKMDT_CB_SRGB;
+        info.ColorCoeffDynamicRanges.FirstChannel = 8;
+        info.ColorCoeffDynamicRanges.SecondChannel = 8;
+        info.ColorCoeffDynamicRanges.ThirdChannel = 8;
+        info.ColorCoeffDynamicRanges.FourthChannel = 8;
+        info.Preference = if preferred {
+            D3DKMDT_MODE_PREFERENCE::D3DKMDT_MP_PREFERRED
+        } else {
+            D3DKMDT_MODE_PREFERENCE::D3DKMDT_MP_NOTPREFERRED
+        };
     }
 
     pub fn fill_graphics_info(&self, info: &mut D3DKMDT_GRAPHICS_RENDERING_FORMAT, format: D3DDDIFORMAT) {
@@ -1553,7 +1571,9 @@ impl Cursor {
 
 pub struct VidPnOutput {
     pub edid: Box<gpu::Edid>,
-    pub current_mode: Option<usize>,
+    pub current_mode: Option<MonitorMode>,
+    /// The modes of the EDID, after the size the host asked for when the driver started: see
+    /// [`VidPnOutput::modes`].
     pub modes: Vec<MonitorMode>,
     pub flipq: Arc<ArrayQueue<(Arc<Allocation>, ScanoutFlip)>>,
     // TODO: FAST_MUTEX
@@ -1593,7 +1613,7 @@ impl VidPnOutput {
         let current_mode = if info.enabled == 0 {
             None
         } else {
-            Some(0)
+            Some(MonitorMode { width: preferred.0, height: preferred.1 })
         };
 
         let cursor = mutex::SpinMutex::new(None);
@@ -1606,6 +1626,19 @@ impl VidPnOutput {
             cursor,
             async_cursor_transfer,
         })
+    }
+
+    /// The modes of the target: the size the host asks for now first, as the preferred mode,
+    /// then the desktop's current mode, which an earlier request may have been and which the OS
+    /// has to find again to keep or restore it, then the others.
+    pub fn modes(&self, request: Option<HostRequest>) -> SmallVec<[MonitorMode; 16]> {
+        let mut modes: SmallVec<[MonitorMode; 16]> = SmallVec::new();
+        for mode in request.map(|r| r.mode).into_iter().chain(self.current_mode).chain(self.modes.iter().copied()) {
+            if !modes.contains(&mode) {
+                modes.push(mode);
+            }
+        }
+        modes
     }
 
     pub fn hide_cursor(&self, scanout: u32, chan: &GpuChannel, empty: &Cursor) -> Result<(), NtStatus> {
@@ -1625,11 +1658,8 @@ impl VidPnOutput {
     pub fn move_cursor(&self, scanout: u32, chan: &GpuChannel, x: i32, y: i32) -> Result<(), NtStatus> {
         let mut cursor = self.cursor.lock();
 
-        let (w, h) = if let Some(current_mode) = self.current_mode {
-            (self.modes[current_mode].width, self.modes[current_mode].height)
-        } else {
-            (self.modes[0].width, self.modes[0].height)
-        };
+        let mode = self.current_mode.unwrap_or(self.modes[0]);
+        let (w, h) = (mode.width, mode.height);
         let x = x.clamp(0, w as i32) as u32;
         let y = y.clamp(0, h as i32) as u32;
 
@@ -1742,7 +1772,7 @@ impl fmt::Debug for VidPnOutput {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("VidPnOutput")
             .field("modes", &self.modes)
-            .field("current_mode", &self.current_mode.and_then(|m| Some(self.modes[m])))
+            .field("current_mode", &self.current_mode)
             .field("flipq", &self.flipq)
             .finish()
     }
