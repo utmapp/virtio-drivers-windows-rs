@@ -2,3 +2,4 @@
 /PRIVATE
 *.env
 *.geany
+/agent/target

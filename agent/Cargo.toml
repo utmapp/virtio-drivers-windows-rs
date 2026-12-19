@@ -1,0 +1,46 @@
+# The display agent: a Windows service which runs itself in the console session to set the
+# desktop to the size the host asks for (see gpu-wddm/src/display_uapi.rs).
+#
+# A user-mode program, so not a member of the driver's workspace: the repository's
+# .cargo/config.toml links everything for the kernel, and its target rustflags have to be
+# replaced, not added to (cargo merges config arrays), which only RUSTFLAGS does:
+#
+#   RUSTFLAGS="-Z unstable-options -C linker-flavor=msvc-lld -C control-flow-guard=yes -C target-feature=+crt-static" \
+#     cargo build --manifest-path agent/Cargo.toml --release --target aarch64-pc-windows-msvc
+
+[package]
+name = "virtio-wddm-agent"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+
+[workspace]
+
+[[bin]]
+name = "virtio_wddm_agent"
+path = "src/main.rs"
+
+[dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Wdk_Graphics_Direct3D",
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Display",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_EventLog",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+]
+
+[profile.release]
+panic = "abort"
+lto = true
+debug = true

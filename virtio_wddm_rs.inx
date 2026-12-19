@@ -22,6 +22,7 @@ VirtioGpu_Files.Usermode = 13 ; DriverStore
 
 [SourceDisksFiles]
 virtio_wddm_rs.sys = 1,,
+virtio_wddm_agent.exe = 1,,
 dx11um_virtio.dll = 1,,
 vulkan_virtio.dll = 1,,
 virtio_icd.x86_64.json = 1,,
@@ -35,6 +36,7 @@ virtio_icd.x86_64.json = 1,,
 
 [VirtioGpu_Files.Driver]
 virtio_wddm_rs.sys,,,2
+virtio_wddm_agent.exe,,,2
 
 [VirtioGpu_Files.Usermode]
 dx11um_virtio.dll,,,0
@@ -49,6 +51,7 @@ AddReg=VirtioGpu_DeviceSettings
 
 [VirtioGpu_Inst.Services]
 AddService = VirtioGpu,0x00000002,VirtioGpu_Service_Inst, VirtioGpu_EventLog_Inst
+AddService = VirtioGpuAgent,0x00000800,VirtioGpu_Agent_Inst,VirtioGpu_Agent_EventLog_Inst ; 0x800: SPSVCINST_STARTSERVICE
 
 [VirtioGpu_Inst.HW]
 AddReg = VirtioGpu_PCI_MSIX
@@ -58,6 +61,36 @@ ServiceType = %SERVICE_KERNEL_DRIVER%
 StartType = %SERVICE_DEMAND_START%
 ErrorControl = %SERVICE_ERROR_IGNORE%
 ServiceBinary = %13%\virtio_wddm_rs.sys
+
+; Sets the desktop to the size the host asks for, from the console session
+[VirtioGpu_Agent_Inst]
+DisplayName = %VirtioGpuAgent.DisplayName%
+Description = %VirtioGpuAgent.Description%
+ServiceType = %SERVICE_WIN32_OWN_PROCESS%
+StartType = %SERVICE_AUTO_START%
+ErrorControl = %SERVICE_ERROR_NORMAL%
+ServiceBinary = %13%\virtio_wddm_agent.exe
+; The service needs only these, to start the agent in the console session: SeTcbPrivilege to
+; set its token's session, SeIncreaseQuotaPrivilege and SeAssignPrimaryTokenPrivilege to start it.
+; The agent it starts keeps only SeChangeNotifyPrivilege (agent/src/service.rs).
+RequiredPrivileges = SeTcbPrivilege,SeIncreaseQuotaPrivilege,SeAssignPrimaryTokenPrivilege,SeChangeNotifyPrivilege
+FailureActions = VirtioGpu_Agent_FailureActions
+
+; If the service's process ends without stopping, start it again after 5 s, three times at most an hour
+[VirtioGpu_Agent_FailureActions]
+ResetPeriod = 3600
+Action = 1,5000 ; SC_ACTION_RESTART
+Action = 1,5000
+Action = 1,5000
+Action = 0,0 ; SC_ACTION_NONE: the service controller repeats the last action
+
+; EventCreate.exe formats each event id from 1 to 1000 as its first insertion string
+[VirtioGpu_Agent_EventLog_Inst]
+AddReg = VirtioGpu_Agent_EventLog_Inst.AddReg
+
+[VirtioGpu_Agent_EventLog_Inst.AddReg]
+HKR,,EventMessageFile,%REG_EXPAND_SZ%,"%%SystemRoot%%\System32\EventCreate.exe"
+HKR,,TypesSupported,%REG_DWORD%,7
 
 [VirtioGpu_EventLog_Inst]
 AddReg = VirtioGpu_EventLog_Inst.AddReg
@@ -88,6 +121,8 @@ HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLim
 ;  *******Localizable Strings*******
 diskId1 = "VirtIO GPU controller Installation Disk"
 VirtioGpu.DeviceDesc = "VirtIO GPU 3D controller"
+VirtioGpuAgent.DisplayName = "VirtIO GPU Display Agent"
+VirtioGpuAgent.Description = "Sets the display resolution to the size the host asks for."
 ManufacturerName = "anonymix007"
 
 ;  *******Non Localizable Strings*******
@@ -98,6 +133,7 @@ SERVICE_DEMAND_START = 0x3
 SERVICE_DISABLED = 0x4
 
 SERVICE_KERNEL_DRIVER = 0x1
+SERVICE_WIN32_OWN_PROCESS = 0x10
 SERVICE_ERROR_IGNORE = 0x0
 SERVICE_ERROR_NORMAL = 0x1
 SERVICE_ERROR_SEVERE = 0x2

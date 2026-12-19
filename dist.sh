@@ -30,6 +30,7 @@ DIR=$(realpath $(dirname "$0"))
 
 DIST=$DIR/target/dist
 DRIVER=$DIR/target/$TARGET/$FLAVOR/virtio_gpu_wddm_rs
+AGENT=$DIR/target/agent/$TARGET/$FLAVOR/virtio_wddm_agent
 MESA=$DIR/target/mesa
 
 CARGO_FLAVOR=""
@@ -47,6 +48,19 @@ fi
 
 if [ "$1" != "--no-build" ]; then
   cargo build $CARGO_FLAVOR --package virtio-gpu-wddm-rs
+
+  # The display agent is a user-mode program, linked against the kit's C runtime and SDK. Only
+  # RUSTFLAGS replaces the kernel link flags of .cargo/config.toml (cargo merges config arrays).
+  (
+    . $DIR/ewdk.env
+    AGENT_RUSTFLAGS="-Z unstable-options -C linker-flavor=msvc-lld -C control-flow-guard=yes -C target-feature=+crt-static"
+    if [ -n "$VFSOVERLAY" ]; then
+      AGENT_RUSTFLAGS="$AGENT_RUSTFLAGS -C link-arg=/vfsoverlay:$VFSOVERLAY"
+    fi
+    export LIB="$VCTOOLSDIR/lib/$WINARCH;$WINSDKDIR/Lib/$WINSDKVER/ucrt/$WINARCH;$WINSDKDIR/Lib/$WINSDKVER/um/$WINARCH"
+    RUSTFLAGS="$AGENT_RUSTFLAGS" cargo build $CARGO_FLAVOR --manifest-path $DIR/agent/Cargo.toml \
+      --target $TARGET --target-dir $DIR/target/agent
+  )
 fi
 
 BUILDDATE=$(TZ=UTC+0 date '+%m/%d/%Y')
@@ -64,8 +78,10 @@ for icd in $DIST/vulkan_*.dll; do
 done
 
 osslsigncode sign -key $KEY -certs $CERT $DRIVER.dll $DIST/$NAME.sys
+osslsigncode sign -key $KEY -certs $CERT $AGENT.exe $DIST/virtio_wddm_agent.exe
 makecat --os-attr "2:10.0" --os "$WINVER" --hwid "$HWID" --output $DIST/$NAME.cat-unsigned $DIST/*
 osslsigncode sign -key $KEY -certs $CERT $DIST/$NAME.cat-unsigned $DIST/$NAME.cat
 rm $DIST/$NAME.cat-unsigned
 cp $DRIVER.pdb $DIST/ ||  echo "No PDB for KMD"
+cp $AGENT.pdb $DIST/ || echo "No PDB for the agent"
 cp $MESA/*.debug $DIST/ || echo "No split debug files"
