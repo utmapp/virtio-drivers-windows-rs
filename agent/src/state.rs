@@ -17,8 +17,18 @@ use crate::service::wide;
 /// Each target's taken generation, if any.
 pub type Taken = [Option<u32>; DISPLAY_MAX_TARGETS];
 
-/// A target is a flag and a generation, both u32 little endian.
+/// What is kept of an adapter.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Kept {
+    pub taken: Taken,
+    /// Which targets had a monitor: one that comes or goes while no agent runs is a replug too.
+    pub connected: [bool; DISPLAY_MAX_TARGETS],
+}
+
+/// A target is flags and a generation, both u32 little endian.
 const RECORD_SIZE: usize = DISPLAY_MAX_TARGETS * 8;
+const FLAG_TAKEN: u32 = 1 << 0;
+const FLAG_CONNECTED: u32 = 1 << 1;
 
 fn open() -> Option<HKEY> {
     let path = wide(&format!(r"SYSTEM\CurrentControlSet\Services\{}\State", crate::SERVICE_NAME));
@@ -35,10 +45,10 @@ fn value_name(luid: u64) -> Vec<u16> {
 }
 
 /// What the agent took of the adapter, or nothing when no agent has seen it.
-pub fn load(luid: u64) -> Taken {
-    let mut taken = [None; DISPLAY_MAX_TARGETS];
+pub fn load(luid: u64) -> Kept {
+    let mut kept = Kept::default();
     let Some(key) = open() else {
-        return taken;
+        return kept;
     };
 
     let mut record = [0u8; RECORD_SIZE];
@@ -49,27 +59,30 @@ pub fn load(luid: u64) -> Taken {
     };
     unsafe { RegCloseKey(key) };
     if error != ERROR_SUCCESS || kind != REG_BINARY || size as usize != RECORD_SIZE {
-        return taken;
+        return kept;
     }
 
     for (target, entry) in record.chunks_exact(8).enumerate() {
-        let flag = u32::from_le_bytes(entry[..4].try_into().unwrap());
+        let flags = u32::from_le_bytes(entry[..4].try_into().unwrap());
         let generation = u32::from_le_bytes(entry[4..].try_into().unwrap());
-        taken[target] = (flag != 0).then_some(generation);
+        kept.taken[target] = (flags & FLAG_TAKEN != 0).then_some(generation);
+        kept.connected[target] = flags & FLAG_CONNECTED != 0;
     }
-    taken
+    kept
 }
 
-pub fn store(luid: u64, taken: &Taken) {
+pub fn store(luid: u64, kept: &Kept) {
     let Some(key) = open() else {
         crate::log_error!("adapter {luid:#x}: the agent's state cannot be kept");
         return;
     };
 
     let mut record = [0u8; RECORD_SIZE];
-    for (entry, target) in record.chunks_exact_mut(8).zip(taken) {
-        entry[..4].copy_from_slice(&(target.is_some() as u32).to_le_bytes());
-        entry[4..].copy_from_slice(&target.unwrap_or(0).to_le_bytes());
+    for (target, entry) in record.chunks_exact_mut(8).enumerate() {
+        let flags = if kept.taken[target].is_some() { FLAG_TAKEN } else { 0 }
+                  | if kept.connected[target] { FLAG_CONNECTED } else { 0 };
+        entry[..4].copy_from_slice(&flags.to_le_bytes());
+        entry[4..].copy_from_slice(&kept.taken[target].unwrap_or(0).to_le_bytes());
     }
     unsafe {
         RegSetValueExW(key, value_name(luid).as_ptr(), 0, REG_BINARY, record.as_ptr(), RECORD_SIZE as u32);

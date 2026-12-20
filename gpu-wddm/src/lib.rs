@@ -456,7 +456,7 @@ unsafe extern "C" fn query_child_status(adapter: HANDLE, child_status: *mut DXGK
 
     match child_status.Type {
         DXGK_CHILD_STATUS_TYPE::StatusConnection => {
-            child_status.__bindgen_anon_1.HotPlug.Connected = gpu.queue_handler().is_some() as _;
+            child_status.__bindgen_anon_1.HotPlug.Connected = gpu.child_status(child_status.ChildUid as usize) as _;
         },
         _ => {
             error!("{}: invalid child status query: {:?}", function!(), child_status.Type);
@@ -1626,14 +1626,14 @@ unsafe extern "C" fn stop_device_and_release_post_display_ownership(adapter: HAN
     let gpu = check_handle!(adapter: Adapter);
     let display_info = check_arg!(mut display_info);
 
-    match gpu.stop_and_release() {
+    match gpu.stop_and_release(target_id as usize) {
         Ok(info) => {
             *display_info = DXGK_DISPLAY_INFORMATION { TargetId: target_id, ..info };
 
             STATUS::SUCCESS
         },
         Err(e) => {
-            error!("{}: failed to queue scanout: {:?}", function!(), e);
+            warn!("{}: the display is not handed back: {:?}", function!(), e);
             e.0
         },
     }.to_u32()

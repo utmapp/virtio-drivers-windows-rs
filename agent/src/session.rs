@@ -50,6 +50,9 @@ const GUID_DEVINTERFACE_DISPLAY_ADAPTER: GUID = GUID::from_u128(0x5b45201d_f2f2_
 /// size once they stop coming for this long, or this long after the first at most.
 const SETTLE: (Duration, Duration) = (Duration::from_millis(250), Duration::from_secs(2));
 
+/// How long the agent leaves Windows to put back its saved layout after a monitor came or went.
+const REPLUG_SETTLE: Duration = Duration::from_secs(3);
+
 /// A mode that could not be set (the input desktop was switching, say) is tried again so often.
 const RETRY: (Duration, u32) = (Duration::from_secs(1), 10);
 
@@ -72,10 +75,16 @@ struct Adapter {
     event: HANDLE,
     /// The generation of each target's request the agent has taken.
     taken: state::Taken,
-    /// What the agent's state keeps of `taken`, which a request not set yet is not in.
-    kept: state::Taken,
+    /// What the agent's state keeps of `taken`, which a request not set yet is not in, and of
+    /// `enabled`.
+    kept: state::Kept,
     /// Targets whose mode could not be set, and the tries left.
     pending: [u32; DISPLAY_MAX_TARGETS],
+    /// Which targets had a monitor when the agent last looked.
+    enabled: [bool; DISPLAY_MAX_TARGETS],
+    /// After a monitor came or went, nothing is set before this: Windows puts its saved layout
+    /// back in its own time, and a size set before that would be undone.
+    settle_until: Option<Instant>,
 }
 
 impl Drop for Adapter {
@@ -118,11 +127,14 @@ impl Adapter {
             device: 0,
             event: null_mut(),
             taken: [None; DISPLAY_MAX_TARGETS],
-            kept: [None; DISPLAY_MAX_TARGETS],
+            kept: state::Kept::default(),
             pending: [0; DISPLAY_MAX_TARGETS],
+            enabled: [false; DISPLAY_MAX_TARGETS],
+            settle_until: None,
         };
         adapter.kept = state::load(luid_u64(adapter.luid));
-        adapter.taken = adapter.kept;
+        adapter.taken = adapter.kept.taken;
+        adapter.enabled = adapter.kept.connected;
 
         let mut create: D3DKMT_CREATEDEVICE = unsafe { zeroed() };
         create.Anonymous.hAdapter = adapter.handle;
@@ -182,19 +194,32 @@ impl Adapter {
         let requests = self.query(false)?;
         let first = self.taken.iter().all(Option::is_none);
 
+        // A monitor came or went: Windows puts back the layout it saved for the monitors there are
+        // now, which the host's sizes go before, since nobody picked anything since
+        let shown = requests.targets.map(|target| target.flags & DISPLAY_TARGET_CONNECTED != 0);
+        let replugged = !first && shown[..requests.num_targets as usize] != self.enabled[..requests.num_targets as usize];
+        self.enabled = shown;
+        if replugged {
+            self.settle_until = Some(Instant::now() + REPLUG_SETTLE);
+        }
+        let settling = self.settle_until.is_some_and(|until| Instant::now() < until);
+        if !settling {
+            self.settle_until = None;
+        }
+
         for (target, request) in requests.targets[..requests.num_targets as usize].iter().enumerate() {
             let new = self.taken[target] != Some(request.generation);
             self.taken[target] = Some(request.generation);
 
-            if new && !(first && request.generation == 0) {
+            if (new && !(first && request.generation == 0)) || replugged {
                 self.pending[target] = RETRY.1;
             }
 
-            if self.pending[target] == 0 {
+            if self.pending[target] == 0 || settling {
                 continue;
             }
 
-            if request.flags & DISPLAY_TARGET_ENABLED == 0 {
+            if request.flags & DISPLAY_TARGET_CONNECTED == 0 {
                 self.pending[target] = 0;
                 continue;
             }
@@ -209,9 +234,13 @@ impl Adapter {
             }
         }
 
-        // A request is kept once it is set, or given up: one an agent exited before it set is
-        // taken by the next
-        let kept = core::array::from_fn(|target| if self.pending[target] == 0 { self.taken[target] } else { self.kept[target] });
+        // A request is kept once it is set, or given up, and a monitor that came or went once the
+        // sizes it made the agent set again are: what an agent exited before is taken by the next
+        let done = |target: usize| self.pending[target] == 0 && !settling;
+        let kept = state::Kept {
+            taken: core::array::from_fn(|target| if done(target) { self.taken[target] } else { self.kept.taken[target] }),
+            connected: core::array::from_fn(|target| if done(target) { self.enabled[target] } else { self.kept.connected[target] }),
+        };
         if kept != self.kept {
             self.kept = kept;
             state::store(luid_u64(self.luid), &kept);
@@ -378,11 +407,19 @@ fn set_mode(luid: LUID, target: u32, width: u32, height: u32) -> Result<(), Stri
     follow_input_desktop();
 
     let (mut paths, mut modes) = query_config()?;
+    // A monitor the host just connected has no desktop until Windows gives it one; tried again
+    // RETRY.1 times, which also leaves a target the user turned off alone after that
     let Some((index, source)) = find_path(&paths, &modes, luid, target) else {
-        // No desktop on the target: nothing to resize
-        log_info!("adapter {:#x} target {}: not active", luid_u64(luid), target);
-        return Ok(());
+        return Err("the target has no desktop".into());
     };
+
+    // A duplicated target shares its source with another, whose size the host may ask otherwise:
+    // the topology is the user's, and the source is left as it is
+    let source_index = unsafe { paths[index].sourceInfo.Anonymous.modeInfoIdx };
+    if paths.iter().filter(|path| unsafe { path.sourceInfo.Anonymous.modeInfoIdx } == source_index).count() > 1 {
+        log_info!("adapter {:#x} target {}: duplicated, not resized", luid_u64(luid), target);
+        return Ok(());
+    }
 
     let current = source_size(&modes, source);
     if current == (width, height) {

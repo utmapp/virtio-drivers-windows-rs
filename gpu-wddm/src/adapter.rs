@@ -921,6 +921,15 @@ impl DxgkInterface {
         result
     }
 
+    /// Tells dxgkrnl that a monitor came to or left the target `child`.
+    pub fn indicate_child_status(&self, child: u32, connected: bool) -> Result<(), NtStatus> {
+        let mut status: DXGK_CHILD_STATUS = unsafe { zeroed() };
+        status.Type = DXGK_CHILD_STATUS_TYPE::StatusConnection;
+        status.ChildUid = child;
+        status.__bindgen_anon_1.HotPlug.Connected = connected as _;
+        dxgk_call_status!(<= DISPATCH_LEVEL | self.DxgkCbIndicateChildStatus(&mut status as *mut _))
+    }
+
     pub fn acquire_post_display_ownership(&self) -> Result<DXGK_DISPLAY_INFORMATION, NtStatus> {
         trace!("{}", function!());
         let mut display_info = unsafe { zeroed() };
@@ -2398,10 +2407,15 @@ impl Adapter {
         result
     }
 
-    pub fn stop_and_release(&mut self) -> Result<DXGK_DISPLAY_INFORMATION, NtStatus> {
+    pub fn stop_and_release(&mut self, target: usize) -> Result<DXGK_DISPLAY_INFORMATION, NtStatus> {
         trace!("{}", function!());
         let state = check_state!(self)?;
         let info = state.system_display_info.unwrap();
+        // The target has no monitor while the host does not show the scanout. The DDI requires
+        // STATUS_NOT_SUPPORTED in that case, and dxgkrnl then calls DxgkDdiStopDevice instead.
+        if !state.display.as_ref().is_some_and(|display| display.connected(target)) {
+            return Err(NtStatus(STATUS::NOT_SUPPORTED));
+        }
 
         self.stop()?;
 
@@ -3290,6 +3304,11 @@ impl Adapter {
         Ok(())
     }
 
+    /// Whether a monitor is on the target, the answer of QueryChildStatus.
+    pub fn child_status(&self, child: usize) -> bool {
+        self.state.as_ref().and_then(|state| state.display.as_ref()).is_some_and(|display| display.child_status(child))
+    }
+
     /// The refresh rate of the primary, which the vsync timer runs at for every scanout.
     pub fn refresh_rate(&self) -> RefreshRate {
         self.state.as_ref()
@@ -3311,7 +3330,10 @@ impl Adapter {
             return;
         };
 
-        let is_vga = state.is_vga;
+        if let Some(display) = state.display.as_ref() {
+            display.set_children_known();
+        }
+
         assert!(child_relations.len() <= (state.num_scanouts as usize));
 
         for (i, child) in child_relations.into_iter().enumerate() {
@@ -3320,11 +3342,8 @@ impl Adapter {
             *child = unsafe { zeroed() };
 
             child.ChildDeviceType = DXGK_CHILD_DEVICE_TYPE::TypeVideoOutput;
-            child.ChildCapabilities.HpdAwareness = if is_vga {
-                DXGK_CHILD_DEVICE_HPD_AWARENESS::HpdAwarenessAlwaysConnected
-            } else {
-                DXGK_CHILD_DEVICE_HPD_AWARENESS::HpdAwarenessInterruptible
-            };
+            // A monitor is connected while the host shows the scanout, so it can come and go
+            child.ChildCapabilities.HpdAwareness = DXGK_CHILD_DEVICE_HPD_AWARENESS::HpdAwarenessInterruptible;
 
             let video_output = unsafe { &mut child.ChildCapabilities.Type.VideoOutput};
 
@@ -3333,11 +3352,8 @@ impl Adapter {
             // and this doesn't:
             // *(&mut child.ChildCapabilities.Type.VideoOutput.InterfaceTechnology) = D3DKMDT_VIDEO_OUTPUT_TECHNOLOGY::D3DKMDT_VOT_INTERNAL;
 
-            video_output.InterfaceTechnology = if is_vga {
-                D3DKMDT_VIDEO_OUTPUT_TECHNOLOGY::D3DKMDT_VOT_INTERNAL
-            } else {
-                D3DKMDT_VIDEO_OUTPUT_TECHNOLOGY::D3DKMDT_VOT_OTHER
-            };
+            // VOT_INTERNAL would mean a built-in panel, which cannot be disconnected
+            video_output.InterfaceTechnology = D3DKMDT_VIDEO_OUTPUT_TECHNOLOGY::D3DKMDT_VOT_OTHER;
             video_output.MonitorOrientationAwareness = D3DKMDT_MONITOR_ORIENTATION_AWARENESS::D3DKMDT_MOA_NONE;
             video_output.SupportsSdtvModes = false as _;
             child.AcpiUid = 0;
@@ -3452,7 +3468,7 @@ impl Adapter {
         let targets = &state.source_target_map[source as usize];
 
         if targets.len() == 0 {
-            warn!("{}: source {}: has no targets", function!(), source);
+            debug!("{}: source {}: has no targets", function!(), source);
         }
 
         Ok(targets)
@@ -3582,13 +3598,20 @@ impl Adapter {
             error!("{}: failed to get topology: {:?}", function!(), e)
         )?;
 
-        let num_paths = topology.get_num_paths().inspect_err(|e|
-            error!("{}: failed to get number of paths: {:?}", function!(), e)
-        )?;
+        let num_paths_for_source = match topology.get_num_paths_from_source(commit.AffectedVidPnSourceId) {
+            Err(NtStatus(STATUS::GRAPHICS_SOURCE_NOT_IN_TOPOLOGY)) => 0,
+            result => result.inspect_err(|e|
+                error!("{}: failed to get number of paths for source {}: {:?}", function!(), commit.AffectedVidPnSourceId, e)
+            )?,
+        };
 
-        trace!("{}: num paths: {}", function!(), num_paths);
+        debug!("{}: num paths for source {}: {}", function!(), commit.AffectedVidPnSourceId, num_paths_for_source);
 
-        if num_paths == 0 {
+        // The source is no longer connected to a target, because the monitor was disconnected or the
+        // user turned the display off. There is no pinned mode to read in that case. Do not clear
+        // the target's current_mode: Windows asks for that mode again when it restores the layout.
+        if num_paths_for_source == 0 {
+            state.source_target_map[commit.AffectedVidPnSourceId as usize].clear();
             return Ok(());
         }
 
@@ -3613,12 +3636,6 @@ impl Adapter {
         };
 
         debug!("{}: mode {}x{}", function!(), width, height);
-
-        let num_paths_for_source = topology.get_num_paths_from_source(commit.AffectedVidPnSourceId).inspect_err(|e|
-            error!("{}: failed to get number of paths for source {}: {:?}", function!(), commit.AffectedVidPnSourceId, e)
-        )?;
-
-        debug!("{}: num paths for source {}: {}", function!(), commit.AffectedVidPnSourceId, num_paths_for_source);
 
         let mut targets = SmallVec::new();
         for path in 0..num_paths_for_source {

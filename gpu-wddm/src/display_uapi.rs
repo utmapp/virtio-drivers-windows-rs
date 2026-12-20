@@ -12,8 +12,10 @@ pub const ESCAPE_DISPLAY_TAG: u64 = u64::from_ne_bytes(*b"VESCDISP");
 
 pub const DISPLAY_MAX_TARGETS: usize = 16;
 
-/// [`DisplayTarget::flags`]: the host shows the scanout.
-pub const DISPLAY_TARGET_ENABLED: u32 = 1 << 0;
+/// [`DisplayTarget::flags`]: the host shows the scanout, so the target has a monitor. When a
+/// monitor is connected or disconnected, Windows restores the layout that it saved for the
+/// remaining set of monitors.
+pub const DISPLAY_TARGET_CONNECTED: u32 = 1 << 0;
 
 /// What the host asks of one target (a VidPN target, numbered as the scanout).
 #[repr(C)]

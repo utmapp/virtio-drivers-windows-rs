@@ -99,6 +99,11 @@ pub struct HostDisplay {
     num_scanouts: u8,
     requests: [SpinMutex<Option<HostRequest>>; DISPLAY_MAX_TARGETS],
     refresh: [RefreshRate; DISPLAY_MAX_TARGETS],
+    /// dxgkrnl has asked for the targets (QueryChildRelations): a monitor that comes or goes before
+    /// that is in what QueryChildStatus answers.
+    children_known: AtomicBool,
+    /// For each target, whether we last told dxgkrnl that a monitor is connected.
+    told: [AtomicBool; DISPLAY_MAX_TARGETS],
     listeners: SpinMutex<SmallVec<[Listener; 2]>>,
     stop: AtomicBool,
     chan: GpuChannel,
@@ -125,6 +130,8 @@ impl HostDisplay {
                 })
             )),
             refresh: core::array::from_fn(|scanout| preferred(scanout).map_or(RefreshRate::DEFAULT, |(_, rate)| rate)),
+            children_known: AtomicBool::new(false),
+            told: core::array::from_fn(|_| AtomicBool::new(false)),
             listeners: SpinMutex::new(SmallVec::new()),
             stop: AtomicBool::new(false),
             chan,
@@ -135,9 +142,33 @@ impl HostDisplay {
         *self.requests.get(scanout)?.lock()
     }
 
+    /// Whether the target has a monitor. It has one while the host shows the scanout, so a guest
+    /// can end up without any monitor.
+    pub fn connected(&self, scanout: usize) -> bool {
+        self.request(scanout).is_some_and(|request| request.enabled)
+    }
+
+    /// Answers QueryChildStatus, and records the answer in `told`. Both happen while the request is
+    /// locked. refresh() changes the request first and compares it with `told` afterwards, so if
+    /// our answer becomes outdated, refresh() notices and tells dxgkrnl.
+    pub fn child_status(&self, scanout: usize) -> bool {
+        let Some(request) = self.requests.get(scanout) else {
+            return false;
+        };
+        let request = request.lock();
+        let connected = request.is_some_and(|request| request.enabled);
+        self.told[scanout].store(connected, Ordering::Release);
+        connected
+    }
+
+    pub fn set_children_known(&self) {
+        self.children_known.store(true, Ordering::Release);
+    }
+
     /// Asks the host for its display info and takes the sizes it asks for. Each new size is added
-    /// to the source mode set of the target's monitor, then the listeners are told. False when
-    /// the host gave no info: its event is cleared already, so nothing else asks again.
+    /// to the source mode set of the target's monitor, then the listeners are told. Returns
+    /// false if the host sent no info, or if dxgkrnl did not accept that a monitor was connected or
+    /// disconnected. The caller has to try again then, because the host does not repeat its event.
     fn refresh(&self) -> bool {
         let infos = match self.chan.get_display_info() {
             Ok(infos) => infos,
@@ -187,11 +218,31 @@ impl HostDisplay {
             }
         }
 
+        // After the new sizes are in the monitors' modes: a monitor that arrives takes its modes
+        // from RecommendMonitorModes
+        let mut done = true;
+        if self.children_known.load(Ordering::Acquire) {
+            for scanout in 0..self.num_scanouts as usize {
+                let connected = self.connected(scanout);
+                if self.told[scanout].load(Ordering::Acquire) == connected {
+                    continue;
+                }
+                info!("{}: scanout {}: the host {} it", function!(), scanout, if connected { "shows" } else { "no longer shows" });
+                match self.chan.dxgk_interface().indicate_child_status(scanout as _, connected) {
+                    Ok(()) => self.told[scanout].store(connected, Ordering::Release),
+                    Err(e) => {
+                        error!("{}: scanout {}: failed to indicate the monitor's connection: {:?}", function!(), scanout, e);
+                        done = false;
+                    },
+                }
+            }
+        }
+
         if changed {
             self.notify();
         }
 
-        true
+        done
     }
 
     fn notify(&self) {
@@ -239,7 +290,7 @@ impl HostDisplay {
                     width: request.mode.width,
                     height: request.mode.height,
                     generation: request.generation,
-                    flags: if request.enabled { DISPLAY_TARGET_ENABLED } else { 0 },
+                    flags: if request.enabled { DISPLAY_TARGET_CONNECTED } else { 0 },
                 },
                 None => DisplayTarget::default(),
             };
