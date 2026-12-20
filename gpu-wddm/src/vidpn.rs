@@ -972,7 +972,110 @@ pub fn check_vidpn_source_mode(source_mode: &D3DKMDT_VIDPN_SOURCE_MODE) -> Resul
     Ok(())
 }
 
-pub const REFRESH_RATE_60HZ: (u32, u32) = (148500000, 2475000);
+/// A refresh rate: `numerator` frames every `denominator` seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefreshRate {
+    pub numerator: u32,
+    pub denominator: u32,
+}
+
+impl RefreshRate {
+    /// 60 Hz, as the driver has always reported it, for a host that gives no rate.
+    pub const DEFAULT: Self = Self { numerator: 148500000, denominator: 2475000 };
+
+    /// The rate of a timing whose pixel clock is a whole number of `clock_unit` Hz; None for one
+    /// no display runs at. A whole number of Hz within a clock unit of it is taken for the rate:
+    /// a generated EDID rounds the clock of a 120 Hz timing down to 119.998 Hz, and QEMU stores
+    /// the clock of a DisplayID timing without taking one off, so it reads up to a whole unit
+    /// above the rate.
+    fn from_timing(pixel_clock_hz: u64, clock_unit: u64, h_total: u64, v_total: u64) -> Option<Self> {
+        let frame = h_total.checked_mul(v_total).filter(|&f| f > 0)?;
+        let whole = (pixel_clock_hz + frame / 2) / frame;
+        // Before anything is narrowed to u32: a malformed timing can give any clock
+        if !(23..=500).contains(&whole) {
+            return None;
+        }
+        Some(if (whole * frame).abs_diff(pixel_clock_hz) <= clock_unit {
+            Self { numerator: whole as u32, denominator: 1 }
+        } else {
+            Self::fit(pixel_clock_hz, frame)
+        })
+    }
+
+    /// `n / d` in lowest terms, halved until both fit a u32.
+    fn fit(mut n: u64, mut d: u64) -> Self {
+        let (mut a, mut b) = (n, d);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        if a > 1 {
+            n /= a;
+            d /= a;
+        }
+        while n > u32::MAX as u64 || d > u32::MAX as u64 {
+            n >>= 1;
+            d = (d >> 1).max(1);
+        }
+        Self { numerator: n as u32, denominator: d as u32 }
+    }
+
+    /// A frame, in the 100 ns units of NtTime.
+    pub fn frame_time(&self) -> i64 {
+        (10_000_000u64 * self.denominator as u64 / self.numerator.max(1) as u64) as i64
+    }
+
+    pub fn rational(&self) -> D3DDDI_RATIONAL {
+        D3DDDI_RATIONAL { Numerator: self.numerator, Denominator: self.denominator }
+    }
+}
+
+/// The refresh rate of the host's display, from the preferred timing of the EDID it generates:
+/// a detailed timing descriptor or, for a size too large for one, the detailed timing of a
+/// DisplayID extension (type I in DisplayID 1.x, pixel clock in 10 kHz units; type VII in 2.x,
+/// 1 kHz units; every field stored minus one). Read before normalize_host_edid() takes both out.
+pub fn host_refresh_rate(edid: &gpu::Edid) -> Option<RefreshRate> {
+    const BLOCK: usize = 128;
+    const DISPLAYID: u8 = 0x70;
+    const TYPE_I: u8 = 0x03;
+    const TYPE_VII: u8 = 0x22;
+    const TIMING: usize = 20;
+
+    if let Ok(timing) = edid.preferred_timing() {
+        return RefreshRate::from_timing(timing.pixel_clock_hz as u64, 10_000,
+                                        (timing.h_active + timing.h_blank) as u64,
+                                        (timing.v_active + timing.v_blank) as u64);
+    }
+
+    let size = (edid.size as usize).min(edid.data.len());
+    if size < BLOCK {
+        return None;
+    }
+    let field = |p: &[u8], at: usize| u16::from_le_bytes([p[at], p[at + 1]]) as u64 + 1;
+    for block in 1..=edid.data[126] as usize {
+        let Some(ext) = edid.data.get(block * BLOCK..(block + 1) * BLOCK).filter(|_| (block + 1) * BLOCK <= size) else {
+            break;
+        };
+        if ext[0] != DISPLAYID {
+            continue;
+        }
+        // The section: version, length, product type, extension count, then its data blocks
+        let end = (5 + ext[2] as usize).min(BLOCK - 1);
+        let mut at = 5;
+        while at + 3 <= end {
+            let (tag, len) = (ext[at], ext[at + 2] as usize);
+            let payload = &ext[at + 3..(at + 3 + len).min(end)];
+            if (tag == TYPE_I || tag == TYPE_VII) && payload.len() >= TIMING {
+                let unit = if tag == TYPE_I { 10_000 } else { 1_000 };
+                let clock = (payload[0] as u64 | (payload[1] as u64) << 8 | (payload[2] as u64) << 16) + 1;
+                return RefreshRate::from_timing(clock * unit, unit,
+                                                field(payload, 4) + field(payload, 6),
+                                                field(payload, 12) + field(payload, 14));
+            }
+            at += 3 + len;
+        }
+    }
+    None
+}
 
 /// Makes the host's EDID the same whatever the size of its window.
 ///
@@ -985,7 +1088,9 @@ pub const REFRESH_RATE_60HZ: (u32, u32) = (148500000, 2475000);
 ///
 /// The preferred timing becomes a fixed 1024x768, the display descriptors follow it, the
 /// extensions from the DisplayID block on go, and the image size is left undefined. The driver's
-/// modes take the host's size from the display info, not from here.
+/// modes take the host's size from the display info and its rate from host_refresh_rate(), not
+/// from here; the range limits go too, since those modes' line and pixel rates need not be in the
+/// ranges the host gives for its own timings.
 pub fn normalize_host_edid(edid: &mut gpu::Edid) {
     const BLOCK: usize = 128;
     const DESCRIPTORS: usize = 54;
@@ -995,6 +1100,7 @@ pub fn normalize_host_edid(edid: &mut gpu::Edid) {
     const CHECKSUM: usize = 127;
     const DISPLAYID: u8 = 0x70;
     const DUMMY_TAG: u8 = 0x10;
+    const RANGE_LIMITS_TAG: u8 = 0xFD;
     // 1024x768 at 60 Hz (VESA DMT), with no image size
     const PREFERRED: [u8; DESCRIPTOR] = [
         0x64, 0x19, 0x00, 0x40, 0x41, 0x00, 0x26, 0x30, 0x18, 0x88, 0x36, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,
@@ -1014,7 +1120,7 @@ pub fn normalize_host_edid(edid: &mut gpu::Edid) {
     for i in 0..4 {
         let descriptor = &edid.data[DESCRIPTORS + i * DESCRIPTOR..][..DESCRIPTOR];
         let is_timing = descriptor[0] != 0 || descriptor[1] != 0;
-        if !is_timing && descriptor[3] != DUMMY_TAG && count < 4 {
+        if !is_timing && descriptor[3] != DUMMY_TAG && descriptor[3] != RANGE_LIMITS_TAG && count < 4 {
             descriptors[count].copy_from_slice(descriptor);
             count += 1;
         }
@@ -1060,25 +1166,21 @@ pub struct MonitorMode {
 }
 
 impl MonitorMode {
-    pub fn fill_video_signal_info(&self, info: &mut D3DKMDT_VIDEO_SIGNAL_INFO) {
+    /// The signal of the mode at `rate`, with no blanking: the line and pixel rates follow from
+    /// the size, so every size has the rate the host's display runs at.
+    pub fn fill_video_signal_info(&self, info: &mut D3DKMDT_VIDEO_SIGNAL_INFO, rate: RefreshRate) {
         info.VideoStandard = D3DKMDT_VIDEO_SIGNAL_STANDARD::D3DKMDT_VSS_OTHER;
         info.TotalSize.cx = self.width;
         info.TotalSize.cy = self.height;
         info.ActiveSize = info.TotalSize;
-        if true {
-            info.VSyncFreq = (148500000, 2475000).into();
-            info.HSyncFreq = (67500, 1).into();
-            info.PixelRate = 148500000;
-        } else {
-            info.VSyncFreq = (!1, !1).into();
-            info.HSyncFreq = (!1, !1).into();
-            info.PixelRate = !1;
-        }
+        info.VSyncFreq = rate.rational();
+        info.HSyncFreq = RefreshRate::fit(rate.numerator as u64 * self.height as u64, rate.denominator as u64).rational();
+        info.PixelRate = (rate.numerator as u64 * self.width as u64 * self.height as u64 / rate.denominator.max(1) as u64) as _;
         info.__bindgen_anon_1.ScanLineOrdering = D3DDDI_VIDEO_SIGNAL_SCANLINE_ORDERING::D3DDDI_VSSLO_PROGRESSIVE;
     }
 
-    pub fn fill_monitor_source_mode(&self, info: &mut D3DKMDT_MONITOR_SOURCE_MODE, preferred: bool) {
-        self.fill_video_signal_info(&mut info.VideoSignalInfo);
+    pub fn fill_monitor_source_mode(&self, info: &mut D3DKMDT_MONITOR_SOURCE_MODE, preferred: bool, rate: RefreshRate) {
+        self.fill_video_signal_info(&mut info.VideoSignalInfo, rate);
 
         info.Origin = D3DKMDT_MONITOR_CAPABILITIES_ORIGIN::D3DKMDT_MCO_DRIVER;
         info.ColorBasis = D3DKMDT_COLOR_BASIS::D3DKMDT_CB_SRGB;
@@ -1104,7 +1206,6 @@ impl MonitorMode {
     }
 }
 
-const FPS: u8 = 60;
 
 pub struct FlipTimerContext {
     // The flip each scanout shows, which a vsync without a new flip repeats
@@ -1115,6 +1216,8 @@ pub struct FlipTimerContext {
     pub vsync_enabled: AtomicBool,
     pub vsync_timestamp: AtomicI64,
     pub chan: GpuChannel,
+    /// A frame of the primary's refresh rate, in 100 ns: one timer serves every scanout.
+    pub frame_time: i64,
 }
 
 unsafe impl Send for FlipTimerContext {}
@@ -1203,7 +1306,7 @@ impl FlipTimer {
         let inner = Box::new(data);
         let timer = ExTimer::new_hires(|timer: &ExTimer<FlipTimerContext>, context: &FlipTimerContext| {
             //trace!("{}: flip", function!());
-            let frame_dt = NtTime::fps(FPS).0.unwrap();
+            let frame_dt = context.frame_time;
 
             let (now_ts, freq) = ke_query_performance_counter();
             let now = NtTime::performance_counter(now_ts, freq).0.unwrap();
@@ -1217,7 +1320,7 @@ impl FlipTimer {
                 debug!("{}: timer missed too much, resyncing: now {}, delta {}", function!(), now, delta);
                 context.vsync_timestamp.store(now + frame_dt, Ordering::Release);
 
-                NtTime::fps(FPS)
+                NtTime(Some(frame_dt))
             };
 
             let _ = timer.start_oneshot(timeout);
@@ -1232,7 +1335,7 @@ impl FlipTimer {
     }
 
     pub fn start(&self) -> Result<(), NtStatus> {
-        let timeout = NtTime::fps(FPS);
+        let timeout = NtTime(Some(self.inner.frame_time));
 
         let (now_ts, freq) = ke_query_performance_counter();
         let timestamp = NtTime::performance_counter(now_ts, freq).0.unwrap() + timeout.0.unwrap();
@@ -1638,6 +1741,8 @@ impl Cursor {
 
 pub struct VidPnOutput {
     pub edid: Box<gpu::Edid>,
+    /// The rate of the host's display, which every mode of the target has.
+    pub refresh: RefreshRate,
     pub current_mode: Option<MonitorMode>,
     /// The modes of the EDID, after the size the host asked for when the driver started: see
     /// [`VidPnOutput::modes`].
@@ -1651,7 +1756,7 @@ pub struct VidPnOutput {
 }
 
 impl VidPnOutput {
-    pub fn new(info: gpu::DisplayOne, edid: Box<gpu::Edid>) -> Result<Self, NtStatus> {
+    pub fn new(info: gpu::DisplayOne, edid: Box<gpu::Edid>, refresh: RefreshRate) -> Result<Self, NtStatus> {
         let async_cursor_transfer = SyncEvent::new()?;
 
         let preferred = if info.rect.width < 640 || info.rect.height < 480 {
@@ -1688,6 +1793,7 @@ impl VidPnOutput {
         Ok(Self {
             current_mode,
             edid,
+            refresh,
             modes,
             flipq,
             cursor,

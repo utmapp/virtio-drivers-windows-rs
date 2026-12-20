@@ -895,7 +895,7 @@ impl DxgkInterface {
     /// Adds a mode to the source mode set of the monitor on `target`. dxgkrnl builds that set
     /// from RecommendMonitorModes once, when the monitor arrives, and takes no target mode outside
     /// it, so a size the host asks for later has to be added.
-    pub fn add_monitor_source_mode(&self, target: D3DDDI_VIDEO_PRESENT_TARGET_ID, mode: &MonitorMode) -> Result<(), NtStatus> {
+    pub fn add_monitor_source_mode(&self, target: D3DDDI_VIDEO_PRESENT_TARGET_ID, mode: &MonitorMode, rate: RefreshRate) -> Result<(), NtStatus> {
         let mut monitor: *const DXGK_MONITOR_INTERFACE = null_mut();
         dxgk_call_status!(<= PASSIVE_LEVEL | self.DxgkCbQueryMonitorInterface(DXGK_MONITOR_INTERFACE_VERSION::DXGK_MONITOR_INTERFACE_VERSION_V1, &mut monitor as *mut _))?;
         let monitor = unsafe { monitor.as_ref() }.ok_or(STATUS::UNSUCCESSFUL)?;
@@ -910,7 +910,7 @@ impl DxgkInterface {
 
         let mode_set = MonitorSourceModeSetInterface::new(set, set_interface);
         let result = mode_set.create_new_mode_info_autorelease().and_then(|mut mode_info| {
-            mode.fill_monitor_source_mode(&mut mode_info, false);
+            mode.fill_monitor_source_mode(&mut mode_info, false, rate);
             mode_set.add_mode_autorelease(mode_info)
         });
 
@@ -1829,15 +1829,20 @@ impl Adapter {
         //let addrs = [const { (AtomicU64::new(0), AtomicPtr::new(null_mut())) }; 16];
 
         let mut system_display_resolution = None;
+        // One rate for every scanout, the primary's: one vsync timer serves them all, and
+        // DescribeAllocation has to give a primary the rate of the modes it is shown in
+        let mut refresh = None;
         for scanout in 0..(num_scanouts as usize) {
             let mut edid = chan.get_edid(scanout as _)?;
+            let refresh = *refresh.get_or_insert_with(|| host_refresh_rate(&edid).unwrap_or(RefreshRate::DEFAULT));
+            info!("scanout {}: refresh rate {}/{}", scanout, refresh.numerator, refresh.denominator);
             normalize_host_edid(&mut edid);
             let preferred_resolution = map_virtio_error!(edid.preferred_resolution())?;
             if scanout == 0 {
                 system_display_resolution = Some(preferred_resolution);
             }
 
-            let info = VidPnOutput::new(display_modes[scanout], edid)?;
+            let info = VidPnOutput::new(display_modes[scanout], edid, refresh)?;
 
             debug!("scanout {}: {:?}", scanout, info);
             for (i, mode) in info.modes.iter().enumerate() {
@@ -1848,7 +1853,7 @@ impl Adapter {
         }
 
         let display = HostDisplay::new(chan.clone(), num_scanouts, &display_modes, |scanout| {
-            state.outputs.get(scanout)?.as_ref().map(|output| output.modes[0])
+            state.outputs.get(scanout)?.as_ref().map(|output| (output.modes[0], output.refresh))
         })?;
         state.display_worker = Some(DisplayWorker::start(display.clone())?);
         state.display = Some(display);
@@ -1881,6 +1886,7 @@ impl Adapter {
         //}
 
         if cfg!(feature = "display") {
+            let frame_time = state.outputs[0].as_ref().map_or(RefreshRate::DEFAULT, |output| output.refresh).frame_time();
             let flip_timer = FlipTimer::try_new(FlipTimerContext {
                 shown: [const { wdk::spin::SpinMutex::new(ScanoutFlip::Address(0)) }; 16],
                 num_scanouts,
@@ -1889,6 +1895,7 @@ impl Adapter {
                 vsync_enabled,
                 vsync_timestamp: AtomicI64::new(0),
                 chan,
+                frame_time,
             }).inspect_err(|e|
                 error!("{}: failed to create flip timer: {:?}", function!(), e)
             )?;
@@ -3283,6 +3290,13 @@ impl Adapter {
         Ok(())
     }
 
+    /// The refresh rate of the primary, which the vsync timer runs at for every scanout.
+    pub fn refresh_rate(&self) -> RefreshRate {
+        self.state.as_ref()
+            .and_then(|state| state.outputs[0].as_ref().map(|output| output.refresh))
+            .unwrap_or(RefreshRate::DEFAULT)
+    }
+
     pub fn num_scanouts(&self) -> Result<u8, NtStatus> {
         trace!("{}", function!());
 
@@ -3389,8 +3403,8 @@ impl Adapter {
             return Err(NtStatus(STATUS::INVALID_PARAMETER));
         }
 
-        let modes = match &state.outputs[scanout] {
-            Some(info) => info.modes(state.host_request(scanout)),
+        let (modes, refresh) = match &state.outputs[scanout] {
+            Some(info) => (info.modes(state.host_request(scanout)), info.refresh),
             None => {
                 error!("{}: no modes for scanout {}", function!(), scanout);
                 return Err(NtStatus(STATUS::GRAPHICS_CHILD_DESCRIPTOR_NOT_SUPPORTED));
@@ -3400,7 +3414,7 @@ impl Adapter {
         let mode_interface = MonitorSourceModeSetInterface::new(recommend_monitor_modes.hMonitorSourceModeSet, recommend_monitor_modes.pMonitorSourceModeSetInterface);
         for (i, mode) in modes.iter().enumerate() {
             let mut mode_info = mode_interface.create_new_mode_info_autorelease().inspect_err(|e| error!("{}: failed to create mode info: {:?}", function!(), e))?;
-            mode.fill_monitor_source_mode(&mut mode_info, i == 0);
+            mode.fill_monitor_source_mode(&mut mode_info, i == 0, refresh);
             mode_interface.add_mode_autorelease(mode_info)?;
         }
 
@@ -3722,7 +3736,7 @@ impl Adapter {
                     for (i, mode) in modes.iter().enumerate().filter(|(_, m)| pinned_source_resolution.is_none_or(|s| s == Some((m.width, m.height)))) {
                         let mut mode_info = target_mode_set.create_new_mode_info_autorelease()?;
 
-                        mode.fill_video_signal_info(&mut mode_info.VideoSignalInfo);
+                        mode.fill_video_signal_info(&mut mode_info.VideoSignalInfo, output.refresh);
 
                         let preference = if i == 0 {
                             D3DKMDT_MODE_PREFERENCE::D3DKMDT_MP_PREFERRED

@@ -757,6 +757,7 @@ unsafe extern "C" fn close_allocation(device: HANDLE, close_allocation: *const D
 
 unsafe extern "C" fn describe_allocation(adapter: HANDLE, describe_allocation: *mut DXGKARG_DESCRIBEALLOCATION) -> NTSTATUS {
     trace!("{}", function!());
+    let gpu = check_handle!(adapter: Adapter);
     let describe_allocation = check_arg!(mut describe_allocation);
     let alloc = check_handle_arc!(describe_allocation.hAllocation: Allocation);
     match alloc.description() {
@@ -765,7 +766,9 @@ unsafe extern "C" fn describe_allocation(adapter: HANDLE, describe_allocation: *
             describe_allocation.Height = desc.height;
             describe_allocation.Format = desc.format;
             describe_allocation.MultisampleMethod = D3DDDI_MULTISAMPLINGMETHOD { NumSamples: 1, NumQualityLevels: 1 };
-            describe_allocation.RefreshRate = D3DDDI_RATIONAL { Numerator: 148500000, Denominator: 2475000 };
+            // The rate of the modes: a compositor that finds its primary described at a rate the
+            // mode has not takes the device for stale
+            describe_allocation.RefreshRate = gpu.refresh_rate().rational();
             describe_allocation.PrivateDriverFormatAttribute = 0;
             STATUS::SUCCESS
         }

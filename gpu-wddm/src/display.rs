@@ -42,7 +42,7 @@ use crate::device::Device;
 use crate::display_uapi::*;
 use crate::function;
 use crate::queue::GpuChannel;
-use crate::vidpn::MonitorMode;
+use crate::vidpn::{MonitorMode, RefreshRate};
 
 /// The smallest size a host request makes a target: below it, the desktop does not fit.
 const MIN_SIZE: (u32, u32) = (640, 480);
@@ -98,6 +98,7 @@ impl Drop for Listener {
 pub struct HostDisplay {
     num_scanouts: u8,
     requests: [SpinMutex<Option<HostRequest>>; DISPLAY_MAX_TARGETS],
+    refresh: [RefreshRate; DISPLAY_MAX_TARGETS],
     listeners: SpinMutex<SmallVec<[Listener; 2]>>,
     stop: AtomicBool,
     chan: GpuChannel,
@@ -110,18 +111,20 @@ unsafe impl Sync for HostDisplay {}
 impl HostDisplay {
     /// Each target starts with what the host asked for in `infos`, the display info the driver
     /// started with, the same way refresh() takes it later; one the host shows nothing on, with
-    /// its `preferred` mode. A scanout with no preferred mode has no target.
+    /// its `preferred` mode. A scanout with no preferred mode has no target; the rate is the one
+    /// every mode of the target has.
     pub fn new(chan: GpuChannel, num_scanouts: u8, infos: &[gpu::DisplayOne; DISPLAY_MAX_TARGETS],
-               preferred: impl Fn(usize) -> Option<MonitorMode>) -> Result<Arc<Self>, NtStatus> {
+               preferred: impl Fn(usize) -> Option<(MonitorMode, RefreshRate)>) -> Result<Arc<Self>, NtStatus> {
         let num_scanouts = num_scanouts.min(DISPLAY_MAX_TARGETS as u8);
         Ok(Arc::try_new(Self {
             num_scanouts,
             requests: core::array::from_fn(|scanout| SpinMutex::new(
-                preferred(scanout).map(|preferred| match HostRequest::requested_mode(&infos[scanout]) {
+                preferred(scanout).map(|(preferred, _)| match HostRequest::requested_mode(&infos[scanout]) {
                     Some(mode) => HostRequest { mode, enabled: true, generation: 0 },
                     None => HostRequest { mode: preferred, enabled: false, generation: 0 },
                 })
             )),
+            refresh: core::array::from_fn(|scanout| preferred(scanout).map_or(RefreshRate::DEFAULT, |(_, rate)| rate)),
             listeners: SpinMutex::new(SmallVec::new()),
             stop: AtomicBool::new(false),
             chan,
@@ -179,7 +182,7 @@ impl HostDisplay {
             }
 
             // No monitor yet: RecommendMonitorModes offers the size when one arrives
-            if let Err(e) = self.chan.dxgk_interface().add_monitor_source_mode(scanout as _, &mode) {
+            if let Err(e) = self.chan.dxgk_interface().add_monitor_source_mode(scanout as _, &mode, self.refresh[scanout]) {
                 warn!("{}: scanout {}: the monitor takes no {}x{}: {:?}", function!(), scanout, mode.width, mode.height, e);
             }
         }
