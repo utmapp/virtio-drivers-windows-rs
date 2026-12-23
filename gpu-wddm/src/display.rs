@@ -1,10 +1,11 @@
 //! The sizes the host asks the scanouts to be, kept up to date from its display events and handed
 //! to the display agent in user mode (see display_uapi.rs).
 //!
-//! The handler thread clears a display event and sets [`GpuChannel::display_changed`]; a thread
-//! of its own here asks for the display info, since the handler thread is the one that answers
-//! the request. A new size goes into the modes of its target before the agent hears of it, so the
-//! mode the agent then sets is one the target has.
+//! All of this runs on the queue handler thread: a display event makes it ask for the display info,
+//! and the answer comes to [`HostDisplay::refresh`]. So nothing here may wait for the host.
+//!
+//! A new size goes into the modes of its target before the agent hears of it, so the mode the agent
+//! then sets is one the target has.
 
 use core::{
     ptr::NonNull,
@@ -14,12 +15,9 @@ use core::{
     },
 };
 
-use alloc::{
-    boxed::Box,
-    sync::{
-        Arc,
-        Weak,
-    },
+use alloc::sync::{
+    Arc,
+    Weak,
 };
 
 use smallvec::SmallVec;
@@ -32,8 +30,6 @@ use wdk::{
     wdm::{
         HANDLE,
         KeEvent,
-        KeThread,
-        NtTime,
     },
 };
 
@@ -48,14 +44,6 @@ use crate::vidpn::{MonitorMode, RefreshRate};
 const MIN_SIZE: (u32, u32) = (640, 480);
 /// The largest: a primary is a texture, and Direct3D textures go no larger.
 const MAX_SIZE: (u32, u32) = (16384, 16384);
-
-/// How often, and how long apart, the worker asks for display info the host did not give.
-const RETRIES: u32 = 5;
-const RETRY_MS: u32 = 1_000;
-
-/// When the driver stops, it logs a warning if the worker has not finished after this time. That
-/// only happens if the host does not answer the worker's request, or if a call into dxgkrnl hangs.
-const STOP_WARNING_MS: u32 = 10_000;
 
 #[derive(Clone, Copy, Debug)]
 pub struct HostRequest {
@@ -105,7 +93,6 @@ pub struct HostDisplay {
     /// For each target, whether we last told dxgkrnl that a monitor is connected.
     told: [AtomicBool; DISPLAY_MAX_TARGETS],
     listeners: SpinMutex<SmallVec<[Listener; 2]>>,
-    stop: AtomicBool,
     chan: GpuChannel,
 }
 
@@ -133,7 +120,6 @@ impl HostDisplay {
             children_known: AtomicBool::new(false),
             told: core::array::from_fn(|_| AtomicBool::new(false)),
             listeners: SpinMutex::new(SmallVec::new()),
-            stop: AtomicBool::new(false),
             chan,
         })?)
     }
@@ -165,19 +151,12 @@ impl HostDisplay {
         self.children_known.store(true, Ordering::Release);
     }
 
-    /// Asks the host for its display info and takes the sizes it asks for. Each new size is added
-    /// to the source mode set of the target's monitor, then the listeners are told. Returns
-    /// false if the host sent no info, or if dxgkrnl did not accept that a monitor was connected or
-    /// disconnected. The caller has to try again then, because the host does not repeat its event.
-    fn refresh(&self) -> bool {
-        let infos = match self.chan.get_display_info() {
-            Ok(infos) => infos,
-            Err(e) => {
-                error!("{}: failed to get the display info: {:?}", function!(), e);
-                return false;
-            },
-        };
-
+    /// Takes the sizes the host asks for in its display info. Each new size is added to the source
+    /// mode set of the target's monitor, then the listeners are told.
+    ///
+    /// The calls into dxgkrnl do not wait for the host: the monitor's locks are only held while
+    /// dxgkrnl calls RecommendMonitorModes, and an indicated child status is queued.
+    pub fn refresh(&self, infos: &[gpu::DisplayOne; DISPLAY_MAX_TARGETS]) {
         let mut changed = false;
         for scanout in 0..self.num_scanouts as usize {
             let requested = HostRequest::requested_mode(&infos[scanout]);
@@ -208,10 +187,6 @@ impl HostDisplay {
             info!("{}: scanout {}: the host asks for {}x{} (generation {})", function!(), scanout, mode.width, mode.height, generation);
             changed = true;
 
-            if self.stop.load(Ordering::Acquire) {
-                return true;
-            }
-
             // No monitor yet: RecommendMonitorModes offers the size when one arrives
             if let Err(e) = self.chan.dxgk_interface().add_monitor_source_mode(scanout as _, &mode, self.refresh[scanout]) {
                 warn!("{}: scanout {}: the monitor takes no {}x{}: {:?}", function!(), scanout, mode.width, mode.height, e);
@@ -220,7 +195,6 @@ impl HostDisplay {
 
         // After the new sizes are in the monitors' modes: a monitor that arrives takes its modes
         // from RecommendMonitorModes
-        let mut done = true;
         if self.children_known.load(Ordering::Acquire) {
             for scanout in 0..self.num_scanouts as usize {
                 let connected = self.connected(scanout);
@@ -230,10 +204,7 @@ impl HostDisplay {
                 info!("{}: scanout {}: the host {} it", function!(), scanout, if connected { "shows" } else { "no longer shows" });
                 match self.chan.dxgk_interface().indicate_child_status(scanout as _, connected) {
                     Ok(()) => self.told[scanout].store(connected, Ordering::Release),
-                    Err(e) => {
-                        error!("{}: scanout {}: failed to indicate the monitor's connection: {:?}", function!(), scanout, e);
-                        done = false;
-                    },
+                    Err(e) => error!("{}: scanout {}: failed to indicate the monitor's connection: {:?}", function!(), scanout, e),
                 }
             }
         }
@@ -241,8 +212,6 @@ impl HostDisplay {
         if changed {
             self.notify();
         }
-
-        done
     }
 
     fn notify(&self) {
@@ -297,77 +266,5 @@ impl HostDisplay {
         }
 
         Ok(())
-    }
-}
-
-/// The thread which takes the host's display events. Dropping it stops the thread and waits for it.
-pub struct DisplayWorker {
-    display: Arc<HostDisplay>,
-    context: *mut Arc<HostDisplay>,
-    thread: Option<KeThread>,
-}
-
-unsafe impl Send for DisplayWorker {}
-unsafe impl Sync for DisplayWorker {}
-
-impl DisplayWorker {
-    pub fn start(display: Arc<HostDisplay>) -> Result<Self, NtStatus> {
-        let context = Box::into_raw(Box::try_new(display.clone())?);
-        let thread = match KeThread::spawn(Self::run, context) {
-            Ok(thread) => thread,
-            Err(e) => {
-                drop(unsafe { Box::from_raw(context) });
-                return Err(e.into());
-            },
-        };
-
-        Ok(Self { display, context, thread: Some(thread) })
-    }
-
-    fn run(display: &mut Arc<HostDisplay>) {
-        info!("running display worker thread");
-        let mut retries = 0;
-        loop {
-            // Signalled from the start: the first pass takes a size asked for after the driver
-            // read the display info. A pass the host gave no info for is tried again, a few times
-            let timeout = if retries > 0 { NtTime::relative_ms(RETRY_MS) } else { NtTime::INFINITE };
-            match display.chan.display_changed().wait(timeout) {
-                Err(NtStatus(STATUS::TIMEOUT)) => {},
-                Err(e) => error!("{}: failed to wait for a display event: {:?}", function!(), e),
-                Ok(()) => retries = 0,
-            }
-
-            if display.stop.load(Ordering::Acquire) {
-                return;
-            }
-
-            if display.refresh() {
-                retries = 0;
-            } else if retries < RETRIES {
-                retries += 1;
-            } else {
-                error!("{}: giving up on the display info until the next display event", function!());
-                retries = 0;
-            }
-        }
-    }
-}
-
-impl Drop for DisplayWorker {
-    fn drop(&mut self) {
-        self.display.stop.store(true, Ordering::Release);
-        self.display.chan.display_changed().set();
-
-        // Never returns while the thread runs: the driver's image may go once the stop is done
-        if let Some(thread) = self.thread.take() {
-            if thread.join(NtTime::relative_ms(STOP_WARNING_MS)).is_err() {
-                error!("{}: the display worker has not stopped in {} ms", function!(), STOP_WARNING_MS);
-                let _ = thread.join(NtTime::INFINITE).inspect_err(|e|
-                    error!("{}: failed to wait for the display worker: {:?}", function!(), e)
-                );
-            }
-        }
-
-        drop(unsafe { Box::from_raw(self.context) });
     }
 }

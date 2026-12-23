@@ -98,7 +98,7 @@ use crate::device::*;
 use crate::command::*;
 use crate::allocation::*;
 use crate::vidpn::*;
-use crate::display::{DisplayWorker, HostDisplay, HostRequest};
+use crate::display::{HostDisplay, HostRequest};
 use crate::display_uapi::*;
 use crate::process::*;
 use crate::atomic_weak::AtomicWeak;
@@ -1151,8 +1151,6 @@ struct AdapterState {
 
     max_simultaneously_running_commands: [AtomicU32; Engine::TOTAL_COUNT as usize],
 
-    // Before the queue handler, which answers its requests: fields drop in order
-    display_worker: Option<DisplayWorker>,
     display: Option<Arc<HostDisplay>>,
 
     queue_handler: QueueHandler,
@@ -1712,7 +1710,6 @@ impl Adapter {
             capset_info <- init_array_from_fn(|_| (CapsetVersionInfo::None, None)),
             queue_handler <- QueueHandler::new(pci_transport, pci_root.configuration_access, *negotiated_features, shmem),
             max_simultaneously_running_commands <- init_array_from_fn(|_| AtomicU32::new(0)),
-            display_worker: None,
             display: None,
             system_display_info: None,
             empty_cursor: None,
@@ -1864,7 +1861,7 @@ impl Adapter {
         let display = HostDisplay::new(chan.clone(), num_scanouts, &display_modes, |scanout| {
             state.outputs.get(scanout)?.as_ref().map(|output| (output.modes[0], output.refresh))
         })?;
-        state.display_worker = Some(DisplayWorker::start(display.clone())?);
+        chan.set_display(&display)?;
         state.display = Some(display);
 
         state.empty_cursor = Some(Cursor::try_new(&chan, 64, 64, 0, 0, 0, 0)?);
@@ -2406,9 +2403,8 @@ impl Adapter {
         } else {
             Ok(())
         };
-        // While the queue handler still answers the display info it may be waiting for
-        if let Some(state) = self.state.as_mut() {
-            drop(state.display_worker.take());
+        if let Some(state) = self.state.as_ref() {
+            state.queue_handler.chan.clear_display();
         }
         // take would overflow the stack lol, safe language btw
         self.state.clear();

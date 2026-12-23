@@ -84,6 +84,7 @@ use crate::adapter::*;
 use crate::uapi::*;
 use crate::allocation::*;
 use crate::command::{*, Command};
+use crate::display::HostDisplay;
 use crate::device::{Context, HwQueue, HwQueueWork, ParkedPresent, PresentCompletion};
 use crate::vidpn::VidPnOutput;
 
@@ -314,6 +315,7 @@ enum Callback<const MAX_INLINE: usize> {
     DmaCompletedHwQueue(Weak<HwQueue>, u64),
     HwQueuePresentDone(Weak<HwQueue>, Arc<PresentCompletion>),
     VSyncCompleted(u32, ScanoutFlip),
+    DisplayInfo,
     //AsyncCallback(dyn FnOnce() -> ()),
     // Async(...),
 }
@@ -1123,6 +1125,15 @@ impl<const Q: u16, const SIZE: usize, const IN: usize, const OUT: usize> Queue<Q
                 self.mark_free(i);
             },
 
+            Callback::DisplayInfo => {
+                let output = self.buffers.outputs[i].take().unwrap();
+                self.mark_free(i);
+
+                if done && let Ok((info, _)) = gpu::RespDisplayInfo::read_from_prefix(output.as_ref()) && let Some(display) = chan.display() {
+                    display.refresh(&info.pmodes);
+                }
+            },
+
             Callback::FreeContextId(id) => {
                 chan.data.context_id.free(id.get());
                 self.mark_free(i);
@@ -1502,9 +1513,8 @@ struct GpuData {
 
     engines: [EngineState; Engine::TOTAL_COUNT as usize],
 
-    /// Set when the host has had a display event, for the display worker: the handler thread,
-    /// which answers the requests the worker makes, cannot wait for one itself.
-    display_changed: SyncEvent,
+    /// Takes the display info that the host is asked for after a display event
+    display: SpinMutex<Weak<HostDisplay>>,
 }
 
 impl GpuData {
@@ -1533,7 +1543,7 @@ impl GpuData {
                 suspend_queue: SegQueue::new(),
             }),
             fence_submissions: SpinMutex::new(SmallVec::new()),
-            display_changed: SyncEvent::new()?,
+            display: SpinMutex::new(Weak::new()),
         }? NtStatus)
     }
 
@@ -1731,8 +1741,25 @@ pub struct GpuChannel {
 }
 
 impl GpuChannel {
-    pub fn display_changed(&self) -> &SyncEvent {
-        &self.data.display_changed
+    fn display(&self) -> Option<Arc<HostDisplay>> {
+        self.data.display.lock().upgrade()
+    }
+
+    /// Gives the host's display info to `display` from now on. It also asks for it once, because the
+    /// host may have changed it since `display` was made.
+    pub fn set_display(&self, display: &Arc<HostDisplay>) -> Result<(), NtStatus> {
+        *self.data.display.lock() = Arc::downgrade(display);
+        self.request_display_info()
+    }
+
+    pub fn clear_display(&self) {
+        *self.data.display.lock() = Weak::new();
+    }
+
+    /// Asks for the display info without waiting; the answer goes to HostDisplay::refresh
+    fn request_display_info(&self) -> Result<(), NtStatus> {
+        let cmd = self.new_header(gpu::Command::GET_DISPLAY_INFO, true, None, None);
+        self.control.request_async::<_, gpu::RespDisplayInfo>(cmd, Callback::DisplayInfo)
     }
 
     pub fn next_resource_id(&self) -> Option<NonZero<u32>> {
@@ -2750,7 +2777,7 @@ impl QueueHandler {
                 },
                 events.config_irq => {
                     // Also set by kick(), so there need not be an event at all
-                    Self::acknowledge_display_event(&mut self.pci_transport, &chan);
+                    Self::handle_display_event(&mut self.pci_transport, &chan);
                 },
                 events.stop => {
                     info!("- stopping thread");
@@ -2780,10 +2807,9 @@ impl QueueHandler {
         }
     }
 
-    /// Clears a display event of the host and wakes the display worker. The event is cleared
-    /// before the worker asks for the display info, so one that comes after the answer was made
-    /// is another event, not lost.
-    fn acknowledge_display_event(pci_transport: &mut PciTransport, chan: &GpuChannel) {
+    /// Clears a display event of the host and then asks for the display info, so that a change after
+    /// the answer was made is another event and not lost.
+    fn handle_display_event(pci_transport: &mut PciTransport, chan: &GpuChannel) {
         let events = match read_config!(*pci_transport, gpu::Config, events_read) {
             Ok(events) => events,
             Err(e) => {
@@ -2800,7 +2826,9 @@ impl QueueHandler {
             error!("{}: failed to clear the display event: {:?}", function!(), e);
         }
 
-        chan.display_changed().set();
+        if let Err(e) = chan.request_display_info() {
+            error!("{}: failed to ask for the display info: {:?}", function!(), e);
+        }
     }
 
     pub fn start_handler_thread(&mut self) -> Result<(), NtStatus> {
