@@ -2004,7 +2004,7 @@ unsafe extern "C" fn present_to_hw_queue(hw_queue: HANDLE, present: *mut DXGKARG
     let hw_queue = check_handle_arc!(hw_queue: HwQueue);
     let present = check_arg!(mut present);
 
-    match hw_queue.context.device.present_to_hw_queue(&hw_queue, present) {
+    match hw_queue.context.device.present_to_hw_queue(present) {
         Ok(()) => STATUS::SUCCESS,
         Err(status) => {
             error!("failed to present to hw queue: {:?}", status);

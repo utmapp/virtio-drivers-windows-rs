@@ -111,6 +111,15 @@ impl CommandDmaPrivate {
         self.allocations.push(alloc);
     }
 
+    /// Marks the allocations busy, until the AllocationsBatch made of them is dropped
+    pub fn mark_busy(&self) {
+        for alloc in self.allocations.iter() {
+            if let Some(alloc) = alloc.alloc.upgrade() {
+                alloc.mark_busy();
+            }
+        }
+    }
+
     /// The records the driver wrote into the private data [start, end) of a buffer it built: one for a render or a
     /// present, and for a paging buffer one per operation which wrote commands (`paging`), up to the invalid tag
     /// DxgkDdiBuildPagingBuffer leaves after the last. A record taken leaves the invalid tag, so a buffer submitted
@@ -201,8 +210,8 @@ impl Command {
         }
     }
 
-    /// The most rectangles one blit command carries: a command which fits a page can be sent from a copy (a present
-    /// parked on a hardware queue), so a blt with more rectangles is split into several commands.
+    /// The most rectangles in one blit command. The presents of a hardware queue are sent from a copy, which can have
+    /// one page at most, so a blt with more rectangles is split into several commands.
     pub const VIRGL_BLIT_MAX_RECTS: usize = (PAGE_SIZE as usize - size_of::<gpu::CmdSubmit3D>()) / size_of::<VirglResourceCopyRegion>();
 
     pub fn virgl_blit_dma_len(rects: &[RECT]) -> usize {
