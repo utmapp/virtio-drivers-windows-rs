@@ -59,6 +59,37 @@ jobs:
             target/x86_64-pc-windows-msvc/debug/virtio_gpu_wddm_rs.dll
             target/x86_64-pc-windows-msvc/debug/virtio_gpu_wddm_rs.pdb
 
+  build-agent:
+    name: Build display agent
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@v6
+
+      - name: Install build dependencies
+        run: |
+          grep -rl azure.archive.ubuntu.com /etc/apt | xargs -r sudo sed -i 's/azure\.archive\.ubuntu\.com/archive.ubuntu.com/g'
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mingw-w64
+
+      - name: Install Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: nightly
+          components: rust-src
+          cache: true
+
+      # A user-mode program, so mingw can link it without the user-mode libraries of the EWDK
+      - name: Build agent
+        run: |
+          cargo build --manifest-path agent/Cargo.toml --target x86_64-pc-windows-gnu --target-dir target/agent
+
+      - name: Upload agent
+        uses: actions/upload-artifact@v7
+        with:
+          name: agent-debug
+          path: target/agent/x86_64-pc-windows-gnu/debug/virtio_wddm_agent.exe
+
   build-user:
     name: Build D3D11 UMD and Mesa
     runs-on: ubuntu-26.04
@@ -172,7 +203,7 @@ jobs:
 
   dist:
     name: Package and test sign
-    needs: [build-kernel, build-user]
+    needs: [build-kernel, build-agent, build-user]
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout project
@@ -206,6 +237,13 @@ jobs:
           name: kmd-debug
           path: kmd
 
+      - name: Download agent
+        background: true
+        uses: actions/download-artifact@v8
+        with:
+          name: agent-debug
+          path: agent-debug
+
       - name: Download D3D11 UMD and Mesa
         background: true
         uses: actions/download-artifact@v8
@@ -230,6 +268,8 @@ jobs:
           mkdir -p target/mesa
           mkdir -p target/symbols
           mkdir -p target/x86_64-pc-windows-msvc/debug
+          mkdir -p target/agent/x86_64-pc-windows-msvc/debug
+          cp agent-debug/*.exe target/agent/x86_64-pc-windows-msvc/debug/
           cp umd/vulkan_*.dll target/symbols/
           mv kmd/*.pdb target/symbols/
           cp umd/* target/mesa/

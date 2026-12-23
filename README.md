@@ -37,6 +37,7 @@ $ tree target/dist
 target/dist
 ├── dx11um_virtio.dll
 ├── virtio_icd.x86_64.json
+├── virtio_wddm_agent.exe
 ├── virtio_wddm_rs.cat
 ├── virtio_wddm_rs.inf
 ├── virtio_wddm_rs.sys
