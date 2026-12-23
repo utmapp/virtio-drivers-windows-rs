@@ -2476,6 +2476,22 @@ impl Adapter {
     }
 
     pub fn submit_command_virtual(&self, submit_command: &DXGKARG_SUBMITCOMMANDVIRTUAL) -> Result<(), NtStatus> {
+        self.try_submit_command_virtual(submit_command).or_else(|e| {
+            error!("{}: refusing submission {}: {:?}", function!(), submit_command.SubmissionFenceId, e);
+
+            // dxgkrnl puts the device in an error state, but counts the fence as completed. We have to do that too, or
+            // the engine waits for it until dxgkrnl resets the GPU.
+            let chan = &check_state!(self)?.queue_handler.chan;
+            let engine = <Context as TaggedExt>::from_handle_silent(submit_command.hContext).map(|context| context.engine)
+                .or(Engine::try_from_node_ordinal(submit_command.NodeOrdinal)).ok_or(STATUS::INVALID_PARAMETER)?;
+            chan.submit_command(engine, submit_command.SubmissionFenceId, &Command::nop(), None)?;
+
+            // Any other error is a bugcheck
+            Err(NtStatus(STATUS::INVALID_PARAMETER))
+        })
+    }
+
+    fn try_submit_command_virtual(&self, submit_command: &DXGKARG_SUBMITCOMMANDVIRTUAL) -> Result<(), NtStatus> {
         let state = check_state!(self)?;
         let chan = &state.queue_handler.chan;
         let fence = submit_command.SubmissionFenceId;
