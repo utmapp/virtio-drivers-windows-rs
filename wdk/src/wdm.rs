@@ -898,23 +898,19 @@ pub fn mm_unmap_locked_pages(mdl: &MdlOwned, addr: NonNull<u8>) {
     unsafe { MmUnmapLockedPages(addr.as_ptr() as _, mdl.0) };
 }
 
-/*
+// These are in ntifs.h, which wdm.h does not include
 mod process_sys {
-    use core::ffi::c_void;
-    /* Big enough for KAPC_STATE on every architecture the driver builds for
-     * (0x30 bytes on x64 and arm64), kept opaque. */
+    use super::PEPROCESS;
+
+    /// KAPC_STATE, which is 0x30 bytes on x64 and arm64
     #[repr(C, align(16))]
     pub struct ApcState(pub [u64; 8]);
+
     unsafe extern "system" {
-        pub fn IoGetCurrentProcess() -> *mut c_void;
-        pub fn PsGetProcessExitStatus(process: *mut c_void) -> i32;
-        pub fn KeStackAttachProcess(process: *mut c_void, state: *mut ApcState);
+        pub fn KeStackAttachProcess(process: PEPROCESS, state: *mut ApcState);
         pub fn KeUnstackDetachProcess(state: *mut ApcState);
-        pub fn ObfReferenceObject(object: *mut c_void) -> isize;
-        pub fn ObfDereferenceObject(object: *mut c_void) -> isize;
     }
 }
-*/
 
 pub struct ProcessRef(PEPROCESS);
 
@@ -948,6 +944,20 @@ impl ProcessRef {
         assert_irql!(<= APC_LEVEL);
         let status = unsafe { PsGetProcessExitStatus(self.0) };
         winresult::NtStatus::from(status) != winresult::STATUS::PENDING
+    }
+
+    /// Runs `f` in the address space of the process
+    pub fn attached<R>(&self, f: impl FnOnce() -> R) -> R {
+        if self.is_current() {
+            return f();
+        }
+
+        assert_irql!(<= APC_LEVEL);
+        let mut state = process_sys::ApcState([0; 8]);
+        unsafe { process_sys::KeStackAttachProcess(self.0, &mut state) };
+        let result = f();
+        unsafe { process_sys::KeUnstackDetachProcess(&mut state) };
+        result
     }
 }
 

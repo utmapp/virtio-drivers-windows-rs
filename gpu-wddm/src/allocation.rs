@@ -856,7 +856,7 @@ impl Allocation {
             },
             ResourceMapping::Blob { map } => {
                 let mut map = map.write();
-                if map.as_ref().is_some_and(|(_, _, _, owner)| !owner.is_current()) {
+                if !destroy && map.as_ref().is_some_and(|(_, _, _, owner)| !owner.is_current()) {
                     error!("{}: the blob is mapped by another process: {:?}", function!(), self);
                     return Err(NtStatus(STATUS::INVALID_PARAMETER));
                 }
@@ -869,20 +869,16 @@ impl Allocation {
 
         // Apparently, freeing blob mapping for a dying process can deadlock Windows.
         // So let's just don't, its address space is going to be cleaned up anyway.
-        // We also should not unmap blobs owned by other processes. In fact, Windows does
-        // not even allow mappable and shareable resources, so apps shouldn't even rely on this.
-        if !owner.is_exiting() && owner.is_current() {
-            mm_unmap_locked_pages(&mdl, ptr);
+        if !owner.is_exiting() {
+            // dxgkrnl can destroy an allocation from a system thread, while the process that mapped
+            // it still runs. The mapping has to go then too: the pages behind it are given to the
+            // next blob that is mapped.
+            owner.attached(|| mm_unmap_locked_pages(&mdl, ptr));
         }
 
-        // We still need to destroy the host mapping on resource destruction
-        if owner.is_current() || destroy {
-            let unmapped = chan.resource_unmap_blob(self.id, offset_alloc);
-            Self::set_flag_mapped(&self.flags, false);
-            unmapped
-        } else {
-            Ok(())
-        }
+        let unmapped = chan.resource_unmap_blob(self.id, offset_alloc);
+        Self::set_flag_mapped(&self.flags, false);
+        unmapped
     }
 
     /*pub fn set_blob_info(&self, blob_layout: BlobLayout) -> Option<()> {
