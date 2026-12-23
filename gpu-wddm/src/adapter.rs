@@ -1915,8 +1915,15 @@ impl Adapter {
 
             self.flip_timer = Some(flip_timer);
 
-            if is_vga {
-                state.system_display_info = Some(state.queue_handler.dxgk_interface().acquire_post_display_ownership()?);
+            // Ask dxgkrnl whether this adapter shows the boot display. It does if it is a VGA
+            // adapter, or if the boot framebuffer is in one of its BARs. In that case we take the
+            // display over from Basic Display, and keep the mode so that we can hand the display
+            // back when the driver stops. For any other adapter dxgkrnl returns a Width of 0 or an
+            // error.
+            match state.queue_handler.dxgk_interface().acquire_post_display_ownership() {
+                Ok(info) if info.Width != 0 => state.system_display_info = Some(info),
+                Ok(_) => debug!("{}: not the POST device", function!()),
+                Err(e) => warn!("{}: no POST display ownership: {:?}", function!(), e),
             }
 
             Ok(num_scanouts)
@@ -2005,7 +2012,9 @@ impl Adapter {
 
                 driver_caps.GpuEngineTopology.NbAsymetricProcessingNodes = Engine::TOTAL_COUNT;
                 driver_caps.SupportSmoothRotation = false as _;
-                driver_caps.SupportNonVGA = state.is_vga as _;
+                // Required with DxgkDdiStopDeviceAndReleasePostDisplayOwnership, which a POST
+                // device without a VGA class code gets too
+                driver_caps.SupportNonVGA = (state.is_vga || state.system_display_info.is_some()) as _;
 
                 driver_caps.MaxPointerWidth = 64;
                 driver_caps.MaxPointerHeight = 64;
@@ -2410,11 +2419,25 @@ impl Adapter {
     pub fn stop_and_release(&mut self, target: usize) -> Result<DXGK_DISPLAY_INFORMATION, NtStatus> {
         trace!("{}", function!());
         let state = check_state!(self)?;
-        let info = state.system_display_info.unwrap();
+        let mut info = state.system_display_info.ok_or_else(|| {
+            error!("{}: the adapter has no POST display to release", function!());
+            NtStatus(STATUS::NOT_SUPPORTED)
+        })?;
         // The target has no monitor while the host does not show the scanout. The DDI requires
         // STATUS_NOT_SUPPORTED in that case, and dxgkrnl then calls DxgkDdiStopDevice instead.
         if !state.display.as_ref().is_some_and(|display| display.connected(target)) {
             return Err(NtStatus(STATUS::NOT_SUPPORTED));
+        }
+        // Basic Display takes the display over now and would draw to the boot framebuffer. That does
+        // not work in two cases:
+        // - The adapter is not a VGA adapter. Its framebuffer is in a BAR, and Windows disables the
+        //   BARs of such a device when it stops.
+        // - The firmware reported a boot display without a framebuffer address.
+        // Report a size of 0 in both cases. Basic Display then runs without a display.
+        if !state.is_vga || unsafe { info.PhysicAddress.QuadPart } == 0 {
+            info.Width = 0;
+            info.Height = 0;
+            info.Pitch = 0;
         }
 
         self.stop()?;
