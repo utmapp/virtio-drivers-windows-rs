@@ -2506,7 +2506,9 @@ impl Adapter {
             debug!("{}: engine {:?} max simultaneously running commands: {}", function!(), engine, simultaneously_running_commands);
         }
 
-        let kernel_submission = submit_command.Flags.Paging() || submit_command.Flags.Present() || submit_command.Flags.RedirectedPresent();
+        // Userspace can ask for RedirectedPresent and NullRendering itself (D3DKMT_SUBMITCOMMANDFLAGS)
+        let flags = &submit_command.Flags;
+        let kernel_submission = (flags.Paging() || flags.Present()) && !flags.RedirectedPresent() && !flags.NullRendering();
 
         let (commands, allocations, written) = if kernel_submission && let Some(dma_priv) = <CommandDmaPrivate as TaggedExt>::from_handle_silent_mut(submit_command.pDmaBufferPrivateData) {
             let CommandDmaPrivate {commands, allocations, written, ..} = core::mem::take(dma_priv);
