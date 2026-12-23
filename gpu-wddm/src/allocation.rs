@@ -482,7 +482,7 @@ impl DeviceSpecificAllocation {
         // There's no race here because this function call is protected with a mutex
         // So only the first ever attached device will be used to create the blob
 
-        if !alloc.has_host_resource() {
+        let Some(res_id) = alloc.id() else {
             // Nothing of it exists on the host, so there is nothing to create or to attach.
             return Ok(Self {
                 tag: VIRTIO_GPU_DEVICE_SPECIFIC_ALLOCATION_TAG,
@@ -495,14 +495,14 @@ impl DeviceSpecificAllocation {
                 },
                 virgl: AtomicBool::new(false),
             });
-        }
+        };
 
         if (alloc.flags.fetch_or(ALLOCATION_FLAG_CREATED, Ordering::SeqCst) & ALLOCATION_FLAG_CREATED) == 0 {
             match alloc.resource {
                 VirtioResource::_3D {..} => warn!("{}: 3d resources should have been created by now", function!()),
                 VirtioResource::Blob {id, mem, flags, size, ..} => {
-                    debug!("{}: creating blob resource id {} ({})", function!(), alloc.id, id);
-                    device.context_create_blob(alloc.id, id, mem, flags, size)?;
+                    debug!("{}: creating blob resource id {} ({})", function!(), res_id, id);
+                    device.context_create_blob(res_id, id, mem, flags, size)?;
                 }
             }
         }
@@ -510,14 +510,14 @@ impl DeviceSpecificAllocation {
         let shadow_virgl = alloc.is_3d() && !matches!(device.capset(), Some(CapsetId::Virgl) | Some(CapsetId::Virgl2));
 
         if shadow_virgl {
-            device.context_attach_virgl(alloc.id).inspect_err(|e| {
+            device.context_attach_virgl(res_id).inspect_err(|e| {
                 error!("{}: failed to attach to shadow virgl: {:?}", function!(), alloc);
                 error!("{}: device: {:?}", function!(), device);
             })?;
         }
 
-        trace!("{}: attaching resource {} to context {} ", function!(), alloc.id, device.context().and_then(|id| Some(id.get())).unwrap_or(0));
-        device.context_attach_resource(alloc.id)?;
+        trace!("{}: attaching resource {} to context {} ", function!(), res_id, device.context().and_then(|id| Some(id.get())).unwrap_or(0));
+        device.context_attach_resource(res_id)?;
 
         Ok(Self {
             tag: VIRTIO_GPU_DEVICE_SPECIFIC_ALLOCATION_TAG,
@@ -532,28 +532,27 @@ impl DeviceSpecificAllocation {
         })
     }
 
-    pub fn ensure_virgl_attached(&self) -> Result<(), NtStatus> {
+    /// Attaches the resource to the virgl context that blits, and returns its id
+    pub fn ensure_virgl_attached(&self) -> Result<NonZero<u32>, NtStatus> {
         let alloc = self.alloc.upgrade().expect("checked by caller already");
         let device = self.device.upgrade().expect("device should still exist");
 
-        if !alloc.has_host_resource() {
-            // A present from or to it: the host has nothing with this id. Of what DxgkDdiPresent
-            // may return, "an invalid handle in the command buffer" is what this is.
-            return Err(NtStatus(STATUS::INVALID_HANDLE));
-        }
+        // A present from or to an allocation without a resource. This is the status that DxgkDdiPresent
+        // is documented to return for an invalid handle.
+        let res_id = alloc.id().ok_or(STATUS::INVALID_HANDLE)?;
 
         if matches!(device.capset(), Some(CapsetId::Virgl) | Some(CapsetId::Virgl2)) {
             /* Already attached, nothing to do */
         } else if self.virgl.swap(true, Ordering::SeqCst) {
             /* Already attached, nothing to do */
         } else {
-            trace!("{}: attaching {} to shadow virgl context", function!(), alloc.id);
-            device.context_attach_virgl(alloc.id).inspect_err(|e| {
+            trace!("{}: attaching {} to shadow virgl context", function!(), res_id);
+            device.context_attach_virgl(res_id).inspect_err(|e| {
                 error!("{}: failed to attach to shadow virgl: {:?}", function!(), alloc);
                 error!("{}: device: {:?}", function!(), device);
             })?;
         }
-        Ok(())
+        Ok(res_id)
     }
 
     pub fn set_mapped(&self, mapped: bool) {
@@ -579,25 +578,25 @@ impl Drop for DeviceSpecificAllocation {
             return;
         };
 
-        if !alloc.has_host_resource() {
+        let Some(res_id) = alloc.id() else {
             return;
-        }
+        };
 
         let context_id = device.context().and_then(|id| Some(id.get())).unwrap_or(0);
         let has_virgl = self.virgl.load(Ordering::SeqCst);
 
-        trace!("{}: detaching resource {} from context {} (shadow virgl: {})", function!(), alloc.id, context_id, has_virgl);
-        match device.context_detach_resource(alloc.id, has_virgl) {
+        trace!("{}: detaching resource {} from context {} (shadow virgl: {})", function!(), res_id, context_id, has_virgl);
+        match device.context_detach_resource(res_id, has_virgl) {
             Ok(()) => {},
             Err(e) => {
-                error!("{}: failed to detach resource {} from context {} (shadow virgl: {}): {:?}", function!(), alloc.id, context_id, has_virgl, e);
+                error!("{}: failed to detach resource {} from context {} (shadow virgl: {}): {:?}", function!(), res_id, context_id, has_virgl, e);
                 error!("{}: alloc: {:?}", function!(), alloc);
                 error!("{}: device: {:?}", function!(), device);
             },
         };
 
         if let Some(alloc) = self.owned.take() {
-            trace!("{}: deallocating resource {})", function!(), alloc.id);
+            trace!("{}: deallocating resource {})", function!(), res_id);
         }
     }
 }
@@ -619,7 +618,8 @@ const ALLOCATION_FLAG_DIRTY:   u32 = 1u32 << 2;
 #[tagged(VIRTIO_GPU_ALLOCATION_TAG)]
 pub struct Allocation {
     pub tag: u64,
-    id: NonZero<u32>,
+    // None if there is no resource on the host, see Allocation::id
+    id: Option<NonZero<u32>>,
     //create_fence: Pin<Arc<KeEvent>>,
     flags: AtomicU32,
     resource: VirtioResource,
@@ -643,7 +643,7 @@ fn merge_entries(a: &MemEntry, b: &MemEntry) -> Option<u32> {
 }
 
 impl Allocation {
-    pub fn new<I: Into<VirtioResource>>(id: NonZero<u32>, cmd: Option<AlignedBox<[u8]>>, info: I) -> Result<Self, NtStatus> {
+    pub fn new<I: Into<VirtioResource>>(id: Option<NonZero<u32>>, cmd: Option<AlignedBox<[u8]>>, info: I) -> Result<Self, NtStatus> {
         let resource = info.into();
 
         // Blobs are created later
@@ -696,17 +696,6 @@ impl Allocation {
         match &self.resource {
             VirtioResource::_3D { flags, .. } => flags.contains(VirglFlags::MAP_COHERENT),
             VirtioResource::Blob { flags, .. } => flags.contains(BlobFlag::MAPPABLE),
-        }
-    }
-
-    /// False for a blob allocation without memory (`BlobMem` empty): it exists for dxgkrnl
-    /// only. A user-mode driver creates one for an object which has to be an allocation
-    /// to the D3D runtime (its residency calls take allocation handles) but is not one which
-    /// this driver would ever read, write, map or present.
-    pub fn has_host_resource(&self) -> bool {
-        match self.resource {
-            VirtioResource::_3D { .. } => true,
-            VirtioResource::Blob { mem, .. } => !mem.is_empty(),
         }
     }
 
@@ -782,8 +771,10 @@ impl Allocation {
         &self.resource
     }
 
+    /// The resource on the host. A blob without memory and flags has none: it exists for dxgkrnl
+    /// only, because the residency calls of the D3D12 runtime need an allocation.
     pub fn id(&self) -> Option<NonZero<u32>> {
-        Some(self.id)
+        self.id
     }
 
     pub fn mapped_range(&self) -> Option<(u64, u64)> {
@@ -812,13 +803,14 @@ impl Allocation {
                     error!("{}: cannot map unmappable blob: {:?}", function!(), self);
                     return Err(NtStatus(STATUS::INVALID_PARAMETER));
                 }
+                let res_id = self.id.ok_or(STATUS::INVALID_PARAMETER)?;
 
                 if self.flags.fetch_or(ALLOCATION_FLAG_MAPPED, Ordering::SeqCst) & ALLOCATION_FLAG_MAPPED != 0 {
                     error!("{}: cannot map blob multiple times: {:?}", function!(), self);
                     return Err(NtStatus(STATUS::ALREADY_COMMITTED));
                 }
 
-                device.context_map_blob(self.id, *size).and_then(|(offset_alloc, bar_offset, map_info)| {
+                device.context_map_blob(res_id, *size).and_then(|(offset_alloc, bar_offset, map_info)| {
                     match self.map_blob_pages(device, *size, bar_offset, map_info) {
                         Ok((mdl, ptr)) => {
                             // Mapped into the calling process: its unmap
@@ -827,7 +819,7 @@ impl Allocation {
                             Ok(ptr)
                         },
                         Err(e) => {
-                            let _ = device.resource_unmap_blob(self.id, offset_alloc).inspect_err(|e|
+                            let _ = device.resource_unmap_blob(res_id, offset_alloc).inspect_err(|e|
                                 error!("{}: failed to unmap blob after a failed map: {:?}", function!(), e)
                             );
                             Err(e)
@@ -886,6 +878,7 @@ impl Allocation {
             warn!("{}: cannot unmap not mapped resource: {:?}", function!(), self);
             return Err(NtStatus(STATUS::INVALID_PARAMETER));
         }
+        let res_id = self.id.ok_or(STATUS::INVALID_PARAMETER)?;
         let Some((offset_alloc, mdl, ptr, owner)) = (match &self.mapping {
             ResourceMapping::_3D { .. } => {
                 unreachable!();
@@ -912,7 +905,7 @@ impl Allocation {
             owner.attached(|| mm_unmap_locked_pages(&mdl, ptr));
         }
 
-        let unmapped = chan.resource_unmap_blob(self.id, offset_alloc);
+        let unmapped = chan.resource_unmap_blob(res_id, offset_alloc);
         Self::set_flag_mapped(&self.flags, false);
         unmapped
     }
@@ -1072,7 +1065,7 @@ impl Allocation {
 
                 if let Some(ptr) = wdk::wdm::mm_map_io_space(first.addr, first.length as _, wdk::wdm::MEMORY_CACHING_TYPE::MmCached) {
                     let slice = NonNull::slice_from_raw_parts(ptr, first.length as _);
-                    warn!("alloc {}: first {:?}", self.id, unsafe { slice.as_ref() } );
+                    warn!("alloc {:?}: first {:?}", self.id, unsafe { slice.as_ref() } );
                     wdk::wdm::mm_unmap_io_space(ptr, first.length as _);
                 } else {
                     error!("{}: failed to map {:?} for {:?}", function!(), first, self);
@@ -1086,7 +1079,7 @@ impl Allocation {
                     //    return Ok(());
                     //};
                     //let slice = NonNull::slice_from_raw_parts(ptr, first.length as _);
-                    //warn!("alloc {}: first {:?}", self.id, unsafe { slice.as_ref() } );
+                    //warn!("alloc {:?}: first {:?}", self.id, unsafe { slice.as_ref() } );
                     //wdk::wdm::mm_unmap_locked_pages(&mdl, ptr);
 
                     Ok(())
@@ -1114,7 +1107,7 @@ impl Allocation {
 
                 if let Some(ptr) = wdk::wdm::mm_map_io_space(last.addr, last.length as _, wdk::wdm::MEMORY_CACHING_TYPE::MmCached) {
                     let slice = NonNull::slice_from_raw_parts(ptr, last.length as _);
-                    warn!("alloc {}: last {:?}", self.id, unsafe { slice.as_ref() } );
+                    warn!("alloc {:?}: last {:?}", self.id, unsafe { slice.as_ref() } );
                     wdk::wdm::mm_unmap_io_space(ptr, last.length as _);
                 } else {
                     error!("{}: failed to map {:?} for {:?}", function!(), last, self);
@@ -1128,7 +1121,7 @@ impl Allocation {
                         return Ok(());
                     };
                     let slice = NonNull::slice_from_raw_parts(ptr, last.length as _);
-                    warn!("alloc {}: last {:?}", self.id, unsafe { slice.as_ref() } );
+                    warn!("alloc {:?}: last {:?}", self.id, unsafe { slice.as_ref() } );
                     wdk::wdm::mm_unmap_locked_pages(&mdl, ptr);
 
                     Ok(())
@@ -1260,7 +1253,7 @@ impl Allocation {
 
     pub fn fill_info(&self, alloc_info: &mut CreateAllocation) {
         *alloc_info = self.resource.clone().into();
-        alloc_info.res_id = self.id.get();
+        alloc_info.res_id = self.id.map_or(0, NonZero::get);
     }
 
     pub fn rect(&self) -> Option<gpu::Rect> {
@@ -1307,7 +1300,7 @@ impl Resource {
             return Err(NtStatus(STATUS::INVALID_PARAMETER));
         };
 
-        warn!("{}: alloc: ({}, {:?}), dev: {:?}", function!(), alloc.id().unwrap(), alloc.resource(), device);
+        warn!("{}: alloc: ({:?}, {:?}), dev: {:?}", function!(), alloc.id(), alloc.resource(), device);
 
         let mut owned_device_specific = self.owned_device_specific.lock();
 

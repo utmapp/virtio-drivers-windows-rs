@@ -259,9 +259,7 @@ impl Device {
         }
 
         let ctx_id = self.context_internal(true).ok_or(STATUS::REINITIALIZATION_NEEDED)?.0;
-        device_specific.ensure_virgl_attached()?;
-
-        let target = device_specific.alloc.upgrade().unwrap().id().unwrap();
+        let target = device_specific.ensure_virgl_attached()?;
 
         let mut query = self.query_buffer.lock();
         let query = if let Some(query) = query.as_ref() {
@@ -529,10 +527,10 @@ impl Device {
             return Err(NtStatus(STATUS::REINITIALIZATION_NEEDED));
         };
 
-        src.ensure_virgl_attached().inspect_err(|e|
+        let src_id = src.ensure_virgl_attached().inspect_err(|e|
             error!("{}: failed to attach to virgl: {:?}", function!(), src_alloc)
         )?;
-        dst.ensure_virgl_attached().inspect_err(|e|
+        let dst_id = dst.ensure_virgl_attached().inspect_err(|e|
             error!("{}: failed to attach to virgl: {:?}", function!(), dst_alloc)
         )?;
 
@@ -545,9 +543,8 @@ impl Device {
                 return Err(NtStatus(STATUS::GRAPHICS_INSUFFICIENT_DMA_BUFFER))
             }
 
-            let id = src_alloc.id().unwrap();
             if let VirtioResource::Blob { layout, .. } = src_alloc.resource() && let Some(layout) = layout.as_ref() {
-                let cmd = Command::virgl_set_type(&self.chan, Some(context_id), id, &layout, None, &mut dmabuf[dmabuf_offset..]);
+                let cmd = Command::virgl_set_type(&self.chan, Some(context_id), src_id, &layout, None, &mut dmabuf[dmabuf_offset..]);
                 dmabuf_offset += cmd.len();
                 dma_priv.commands.push(cmd);
             } else {
@@ -563,9 +560,8 @@ impl Device {
                 return Err(NtStatus(STATUS::GRAPHICS_INSUFFICIENT_DMA_BUFFER))
             }
 
-            let id = dst_alloc.id().unwrap();
             if let VirtioResource::Blob { layout, .. } = dst_alloc.resource() && let Some(layout) = layout.as_ref() {
-                let cmd = Command::virgl_set_type(&self.chan, Some(context_id), id, &layout, None, &mut dmabuf[dmabuf_offset..]);
+                let cmd = Command::virgl_set_type(&self.chan, Some(context_id), dst_id, &layout, None, &mut dmabuf[dmabuf_offset..]);
                 dmabuf_offset += cmd.len();
                 dma_priv.commands.push(cmd);
             } else {
@@ -577,7 +573,7 @@ impl Device {
             let (top_left, dim, stride, offset) = Self::transfer_layout(&src_alloc, (cover_rect + (dx, dy)).top_left(), cover_rect.dimensions());
 
             let transfer = CommandTransfer {
-                res_id: src_alloc.id().unwrap().get(),
+                res_id: src_id.get(),
                 stride,
                 offset,
                 level: 0,
@@ -616,7 +612,7 @@ impl Device {
             }
 
             for rects in dst_subrects.chunks(Command::VIRGL_BLIT_MAX_RECTS) {
-                let cmd = Command::virgl_blit(&self.chan, Some(context_id), src_alloc.id().unwrap(), dst_alloc.id().unwrap(), (dx, dy), rects, None, &mut dmabuf[dmabuf_offset..]);
+                let cmd = Command::virgl_blit(&self.chan, Some(context_id), src_id, dst_id, (dx, dy), rects, None, &mut dmabuf[dmabuf_offset..]);
                 dmabuf_offset += cmd.len();
                 dma_priv.commands.push(cmd);
             }
@@ -626,7 +622,7 @@ impl Device {
             let (top_left, dim, stride, offset) = Self::transfer_layout(&dst_alloc, cover_rect.top_left(), cover_rect.dimensions());
 
             let transfer = CommandTransfer {
-                res_id: dst_alloc.id().unwrap().get(),
+                res_id: dst_id.get(),
                 stride,
                 offset,
                 level: 0,

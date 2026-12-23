@@ -512,9 +512,14 @@ impl Command {
             return None;
         }
 
+        let Some(res_id) = alloc.id() else {
+            error!("{}: no resource to attach pages to for alloc {:?}", function!(), alloc);
+            return None;
+        };
+
         let hdr = gpu::ResourceAttachBacking {
             header: chan.new_header(gpu::Command::RESOURCE_ATTACH_BACKING, true, None, None),
-            resource_id: alloc.id().unwrap().get(),
+            resource_id: res_id.get(),
             nr_entries: n_pages as _,
         };
 

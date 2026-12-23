@@ -2276,9 +2276,9 @@ impl Adapter {
                 }
 
                 if res_busy.wait {
-                    trace!("{}: START WAIT for id {} {:?}", function!(), alloc.id().unwrap(), alloc);
+                    trace!("{}: START WAIT for id {:?} {:?}", function!(), alloc.id(), alloc);
                     alloc.wait();
-                    trace!("{}: END WAIT for id {} {:?}", function!(), alloc.id().unwrap(), alloc);
+                    trace!("{}: END WAIT for id {:?} {:?}", function!(), alloc.id(), alloc);
                 }
 
                 res_busy.is_busy = alloc.is_busy();
@@ -3134,14 +3134,15 @@ impl Adapter {
                     Err(NtStatus(STATUS::NO_MEMORY))?;
                 }
 
-                if { alloc_blob.mem }.is_empty() && ({ alloc_blob.flags } != BlobFlag::NONE || alloc_blob.info.is_valid()) {
-                    // Nothing of it will exist on the host: it can not be mapped, shared with
-                    // the host's other contexts or shown.
+                // Without memory there is no resource on the host, so it cannot be mapped, shared or shown
+                let resource_id = if !{ alloc_blob.mem }.is_empty() {
+                    Some(chan.next_resource_id().ok_or(STATUS::NO_MEMORY)?)
+                } else if { alloc_blob.flags } == BlobFlag::NONE && !alloc_blob.info.is_valid() {
+                    None
+                } else {
                     error!("{}: blob {} without memory has flags or a format", function!(), { alloc_blob.id });
-                    Err(NtStatus(STATUS::INVALID_PARAMETER))?;
-                }
-
-                let resource_id = chan.next_resource_id().ok_or(STATUS::NO_MEMORY)?;
+                    return Err(NtStatus(STATUS::INVALID_PARAMETER));
+                };
 
                 let layout = if alloc_blob.info.is_valid() {
                     Some(BlobLayout {
@@ -3153,20 +3154,13 @@ impl Adapter {
                 } else {
                     None
                 };
-                let allocation = (|| -> Result<Arc<Allocation>, NtStatus> {
-                    Ok(Arc::try_new(Allocation::new(resource_id, submit_3d, (*alloc_blob, layout))?)?)
-                })().inspect_err(|_| {
-                    // Nothing on the host knows the id of one without memory yet
-                    if { alloc_blob.mem }.is_empty() {
-                        chan.free_resource_id(resource_id);
-                    }
-                })?;
+                let allocation = Arc::try_new(Allocation::new(resource_id, submit_3d, (*alloc_blob, layout))?)?;
                 //debug!("{}: allocated blob: {:?}", function!(), allocation);
 
                 alloc_info.PreferredSegment.set_SegmentId0(MemorySegment::BlobHost3D as _);
                 alloc_info.PreferredSegment.set_Direction0(false); // Allocate from start
-                // One without memory takes a page of the segment, whatever size it names
-                alloc_info.Size = if allocation.has_host_resource() { alloc_blob.size } else { PAGE_SIZE as _ };
+                // One without a resource takes a page of the segment, whatever size it names
+                alloc_info.Size = if resource_id.is_some() { alloc_blob.size } else { PAGE_SIZE as _ };
                 alloc_info.FlagsWddm2_mut().set_CpuVisible(false);
                 alloc_info.FlagsWddm2_mut().set_AccessedPhysically(true);
                 *alloc_info.SupportedReadSegmentSet_mut() = MemorySegment::BlobHost3D.mask();
@@ -3200,7 +3194,7 @@ impl Adapter {
 
                 let resource_id = chan.resource_create_3d(alloc_3d)?;
 
-                let allocation = Arc::try_new(Allocation::new(resource_id, submit_3d, *alloc_3d)?)?;
+                let allocation = Arc::try_new(Allocation::new(Some(resource_id), submit_3d, *alloc_3d)?)?;
 
                 debug!("allocated 3d: {:?}", allocation);
                 alloc_info.EvictionSegmentSet = 1;
@@ -3258,11 +3252,6 @@ impl Adapter {
             // No need to destroy resources which were never created
             return;
         };
-
-        if !alloc.has_host_resource() {
-            chan.free_resource_id(id);
-            return;
-        }
 
         //warn!("Destroying allocation: {:?}", alloc);
 
