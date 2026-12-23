@@ -2605,7 +2605,7 @@ impl Adapter {
                 },
                 CommandBody::Fence(virtio_fence) => {
                     trace!("{}: engine {:?}, dxgk_fence {}, virtio_fence {}", function!(), engine, fence, virtio_fence);
-                    chan.submit_fence(engine, fence, virtio_fence);
+                    chan.submit_fence(engine, fence, virtio_fence)?;
                     return Ok(());
                 },
                 _ => {
