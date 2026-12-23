@@ -95,6 +95,12 @@ mod aarch64 {
         }
     }
 
+    impl Drop for SerialPort {
+        fn drop(&mut self) {
+            mm_unmap_io_space(self.addr, size_of::<PL011Registers>() as _);
+        }
+    }
+
     impl Write for SerialPort {
         fn write_str(&mut self, v: &str) -> Result<(), Error> {
             self.uart.write_str(v)
