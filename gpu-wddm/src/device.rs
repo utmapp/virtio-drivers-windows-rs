@@ -1187,8 +1187,6 @@ pub struct Context {
     //suspend_fence: AtomicU64,
     // TODO: thingbuf::StaticThingBuf<u64, 16> + KeEvent for wait-for-space
     suspend_fence: SegQueue<u64>,
-    last_submitted_fence: AtomicU64,
-    last_completed_fence: AtomicU64,
 }
 
 impl Context {
@@ -1200,21 +1198,7 @@ impl Context {
             engine,
             //suspend_fence: AtomicU64::new(0),
             suspend_fence: SegQueue::new(),
-            last_submitted_fence: AtomicU64::new(0),
-            last_completed_fence: AtomicU64::new(0),
         })?)
-    }
-
-    pub fn last_completed_fence(&self) -> u64 {
-        self.last_completed_fence.load(Ordering::SeqCst)
-    }
-
-    fn complete(&self, value: u64) {
-        self.last_completed_fence.fetch_max(value, Ordering::SeqCst);
-    }
-
-    pub fn last_submitted_fence(&self) -> u64 {
-        self.last_submitted_fence.load(Ordering::SeqCst)
     }
 
     pub fn suspend(&self, fence: u64) {
@@ -1335,6 +1319,7 @@ pub struct HwQueue {
     pub fence: D3DKMT_HANDLE,
     pub fence_cpu_va: NonNull<u64>,
     fence_signals: ReorderingQueue,
+    last_submitted_fence: AtomicU64,
 }
 
 /// A present that was sent to the host, released when the host has answered the last of its commands.
@@ -1355,6 +1340,7 @@ impl HwQueue {
             fence,
             fence_cpu_va,
             fence_signals: ReorderingQueue::new(0),
+            last_submitted_fence: AtomicU64::new(0),
         })?)
     }
 
@@ -1368,8 +1354,12 @@ impl HwQueue {
         Ok(())
     }
 
+    pub fn last_submitted_fence(&self) -> u64 {
+        self.last_submitted_fence.load(Ordering::SeqCst)
+    }
+
     pub fn submit(&self, value: u64) {
-        let previous_value = self.context.last_submitted_fence.fetch_max(value, Ordering::SeqCst);
+        let previous_value = self.last_submitted_fence.fetch_max(value, Ordering::SeqCst);
         if value <= previous_value {
             warn!("{}: duplicate fence submitted: {}", function!(), value);
         }
@@ -1390,15 +1380,13 @@ impl HwQueue {
     }
 
     pub fn signal_queued_progress_fences(&self) -> Result<(), NtStatus> {
-        let (new_completion, last_completed) = if let Some((start, end)) = self.fence_signals.pop_range().map(RangeInclusive::into_inner) {
+        if let Some((_, end)) = self.fence_signals.pop_range().map(RangeInclusive::into_inner) {
             let fence_cpu_va = self.get_fence_cpu_va();
             let current = fence_cpu_va.load(Ordering::SeqCst);
             trace!("{}: {:?}: pop {} (current {})", function!(), self.context.dxgk, end, current);
             if current > end {
                 if current == u64::MAX {
                     error!("{}: device lost", function!());
-                    self.context.complete(end);
-                    self.context.notify_context_suspended();
                     return Ok(());
                 } else {
                     // WTF
@@ -1406,23 +1394,12 @@ impl HwQueue {
                 }
             }
 
-            fence_cpu_va.store(end, Ordering::SeqCst);
-            let _ = self.context.device.dxgk_interface().notify_interrupt_synchronized(Interrupt::MonitoredFenceSignaled(self.context.engine))?;
-
-            (true, end)
+            // dxgkrnl can set it to u64::MAX at any time
+            fence_cpu_va.fetch_max(end, Ordering::SeqCst);
+            // TODO: maybe hold off signals while the context is suspended?
+            self.context.device.dxgk_interface().notify_interrupt_synchronized(Interrupt::MonitoredFenceSignaled(self.context.engine))?;
         } else {
             trace!("{}: {:?}: queued: {:?}", function!(), self.context.dxgk, self.fence_signals);
-
-            (false, self.context.last_completed_fence())
-        };
-
-        // TODO: maybe "suspend" earlier by holding off signals until resume?
-        if new_completion {
-            self.context.complete(last_completed);
-        }
-
-        if self.context.last_completed_fence() == self.context.last_submitted_fence() {
-            self.context.notify_context_suspended();
         }
 
         Ok(())
@@ -1440,7 +1417,6 @@ impl Drop for HwQueue {
         //    let fence_cpu_va = self.get_fence_cpu_va();
         //    fence_cpu_va.store(val, Ordering::SeqCst);
         //    let _ = self.context.device.dxgk_interface().notify_interrupt_synchronized(Interrupt::MonitoredFenceSignaled(self.context.engine));
-        //    self.context.complete(val);
         //}
     }
 }

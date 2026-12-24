@@ -2882,7 +2882,7 @@ impl Adapter {
             return Err(NtStatus(STATUS::INVALID_PARAMETER));
         }
 
-        let last_fence = hw_queue.context.last_submitted_fence();
+        let last_fence = hw_queue.last_submitted_fence();
         if last_fence + 1 != current_fence {
             error!("{}: missed fence id: last + 1 != current: {:?} + 1 != {:?}", function!(), last_fence, current_fence);
             return Err(NtStatus(STATUS::INVALID_PARAMETER));

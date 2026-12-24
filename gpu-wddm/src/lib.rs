@@ -1682,8 +1682,9 @@ unsafe extern "C" fn cancel_command(_adapter: HANDLE, cancel_command: *const DXG
     // DXGKARG_CANCELCOMMAND has no flags to tell the driver's buffers from user mode's, so only a context's own kind
     // does: the blit engine is the one without a GPU virtual address space (Engine::fill_metadata), user mode cannot
     // submit to its contexts, and what they run is built by DxgkDdiRender and DxgkDdiPresent, which mark allocations
-    // busy. On any other context the private data may be user mode's (DxgkDdiSubmitCommandVirtual), and what the
-    // driver builds there is paging buffers, whose records hold no allocations.
+    // busy. On any other context the private data may be user mode's (DxgkDdiSubmitCommandVirtual). What the driver
+    // builds there is paging buffers, whose records hold no allocations, and the presents of hardware queues, which mark
+    // theirs busy only when they are submitted. The record of a present that is never submitted keeps two references.
     let Some(context) = <Context as TaggedExt>::from_handle_silent(cancel_command.hContext) else {
         return STATUS::SUCCESS.to_u32();
     };
@@ -1966,22 +1967,16 @@ unsafe extern "C" fn suspend_context(adapter: HANDLE, suspend_context: *const DX
     // when vq progression is blocked on further vq submissions. We might want to handle
     // mid-submission-batch suspend.
 
-    let last_completed = context.last_completed_fence();
-    let last_submitted = context.last_submitted_fence();
+    // The queue handler answers it
+    gpu.submit_suspend(&context, suspend_fence);
+    gpu.kick_queue_handler();
 
-    if last_completed == last_submitted {
-        context.notify_context_suspended();
-        STATUS::SUCCESS
-    } else {
-        gpu.submit_suspend(&context, suspend_fence);
-        gpu.kick_queue_handler();
-        STATUS::PENDING
-    }.to_u32()
+    STATUS::PENDING.to_u32()
 }
 
 unsafe extern "C" fn resume_context(adapter: HANDLE, resume_context: *const DXGKARG_RESUMECONTEXT) -> NTSTATUS {
     trace!("{}", function!());
-    /* nothing to do, we only ever report suspend when every submission is completed */
+    /* nothing to do, a suspend does not stop what the host runs */
     let resume_context = check_arg!(resume_context);
     let context = check_handle_arc!(resume_context.hContext: Context);
     debug!("{}: {:?}: resume", function!(), context.dxgk);
