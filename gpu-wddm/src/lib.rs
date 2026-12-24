@@ -1226,7 +1226,8 @@ unsafe extern "C" fn destroy_device(device: HANDLE) -> NTSTATUS {
     STATUS::SUCCESS.to_u32()
 }
 
-/// The blt of one present takes a few hundred bytes.
+/// The blt of most presents takes a few hundred bytes. One with more than about 1000 rectangles is built in several
+/// passes, each of which leaves a page for the other commands.
 const HW_QUEUE_PRESENT_DMA_BUFFER_SIZE: u32 = 64 * 1024;
 
 unsafe extern "C" fn create_context(device: HANDLE, create_context: *mut DXGKARG_CREATECONTEXT) -> NTSTATUS {
@@ -2000,7 +2001,9 @@ unsafe extern "C" fn present_to_hw_queue(hw_queue: HANDLE, present: *mut DXGKARG
     let present = check_arg!(mut present);
 
     match hw_queue.context.device.present_to_hw_queue(present) {
-        Ok(()) => STATUS::SUCCESS,
+        Ok(true) => STATUS::SUCCESS,
+        // dxgkrnl submits what is built so far, and calls again with another buffer and the MultipassOffset we left
+        Ok(false) => STATUS::GRAPHICS_INSUFFICIENT_DMA_BUFFER,
         Err(status) => {
             error!("failed to present to hw queue: {:?}", status);
             status.0

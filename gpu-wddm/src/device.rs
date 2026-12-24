@@ -297,7 +297,9 @@ impl Device {
     ///
     /// The host runs the blt on another ring than the queue's command buffers. User mode orders them: it has the queue
     /// wait for a monitored fence before and after the present.
-    pub fn present_to_hw_queue(&self, present: &mut DXGKARG_PRESENT) -> Result<(), NtStatus> {
+    ///
+    /// Returns whether the present is complete. Otherwise another pass has to follow.
+    pub fn present_to_hw_queue(&self, present: &mut DXGKARG_PRESENT) -> Result<bool, NtStatus> {
         trace!("{}: device: {:?}, flags: {:?}", function!(), self, present.Flags);
 
         if (present.DmaBufferPrivateDataSize as usize) < size_of::<CommandDmaPrivate>() {
@@ -315,7 +317,8 @@ impl Device {
         // what the buffer had before
         unsafe { dma_priv.write(CommandDmaPrivate::default()) };
 
-        if let Some(built) = self.build_hw_queue_present(present)? {
+        let mut more = false;
+        if let Some(built) = self.build_hw_queue_present(present, &mut more)? {
             unsafe { dma_priv.write(built) };
         }
 
@@ -324,10 +327,10 @@ impl Device {
             present.DmaBufferPrivateDataSize -= size_of::<CommandDmaPrivate>() as u32;
         }
 
-        Ok(())
+        Ok(!more)
     }
 
-    fn build_hw_queue_present(&self, present: &mut DXGKARG_PRESENT) -> Result<Option<CommandDmaPrivate>, NtStatus> {
+    fn build_hw_queue_present(&self, present: &mut DXGKARG_PRESENT, more: &mut bool) -> Result<Option<CommandDmaPrivate>, NtStatus> {
         let allocations = unsafe {
             slice_from_raw_parts(present.__bindgen_anon_1.pAllocationInfo, (DXGK_PRESENT_MAX_INDEX + 1) as usize)
         };
@@ -366,7 +369,7 @@ impl Device {
             return Err(NtStatus(STATUS::INVALID_HANDLE));
         };
 
-        self.build_blt_present(present, src, dst, src_alloc, dst_alloc).map(Some)
+        self.build_blt_present(present, src, dst, src_alloc, dst_alloc, Some(more)).map(Some)
     }
 
     pub fn present(&self, present: &mut DXGKARG_PRESENT) -> Result<(), NtStatus> {
@@ -456,7 +459,7 @@ impl Device {
             return Err(NtStatus(STATUS::INVALID_PARAMETER));
         }
 
-        let dma_priv = self.build_blt_present(present, src, dst, src_alloc, dst_alloc)?;
+        let dma_priv = self.build_blt_present(present, src, dst, src_alloc, dst_alloc, None)?;
         dma_priv.mark_busy();
 
         unsafe {
@@ -511,8 +514,11 @@ impl Device {
 
     /// The blt of a present, built into its DMA buffer. Returns what the submission of that buffer needs. The caller has to
     /// mark the allocations busy.
+    ///
+    /// With `more`, a present with too many rectangles for the DMA buffer is built in several passes: it says whether
+    /// another one has to follow.
     fn build_blt_present(&self, present: &mut DXGKARG_PRESENT, src: Arc<DeviceSpecificAllocation>, dst: Arc<DeviceSpecificAllocation>,
-                         src_alloc: Arc<Allocation>, dst_alloc: Arc<Allocation>) -> Result<CommandDmaPrivate, NtStatus> {
+                         src_alloc: Arc<Allocation>, dst_alloc: Arc<Allocation>, more: Option<&mut bool>) -> Result<CommandDmaPrivate, NtStatus> {
         let mut dmabuf_offset = 0;
         let dmabuf = slice_from_raw_parts_mut(present.pDmaBuffer as *mut u8, present.DmaSize as _);
         let mut dma_priv = CommandDmaPrivate::new();
@@ -521,6 +527,19 @@ impl Device {
             slice_from_raw_parts(present.pDstSubRects, present.SubRectCnt as _)
         } else {
             from_ref(&present.DstRect)
+        };
+
+        let mut next_pass = None;
+        let dst_subrects = if more.is_some() {
+            // As many as fit, with room for the other commands, which take less than a page
+            let rest = &dst_subrects[(present.MultipassOffset as usize).min(dst_subrects.len() - 1)..];
+            let count = Command::virgl_blit_max_rects(dmabuf.len().saturating_sub(PAGE_SIZE as usize)).clamp(1, rest.len());
+            if count < rest.len() {
+                next_pass = Some(present.MultipassOffset + count as u32);
+            }
+            &rest[..count]
+        } else {
+            dst_subrects
         };
 
         let mut cover_rect = dst_subrects[0];
@@ -669,6 +688,10 @@ impl Device {
         }
 
         present.pDmaBuffer = unsafe { present.pDmaBuffer.byte_add(dmabuf_offset) };
+        if let Some(more) = more {
+            *more = next_pass.is_some();
+            present.MultipassOffset = next_pass.unwrap_or(0);
+        }
 
         dma_priv.attach_allocation(src, false);
         dma_priv.attach_allocation(dst, true);

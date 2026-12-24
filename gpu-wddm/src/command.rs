@@ -219,6 +219,15 @@ impl Command {
             + size_of::<VirglResourceCopyRegion>() * rects.len()
     }
 
+    /// How many rectangles `virgl_blit` commands of at most `len` bytes can take
+    pub fn virgl_blit_max_rects(len: usize) -> usize {
+        const HEADER_SIZE: usize = size_of::<gpu::CmdSubmit3D>();
+        const ITEM_SIZE:   usize = size_of::<VirglResourceCopyRegion>();
+
+        let full = HEADER_SIZE + ITEM_SIZE * Command::VIRGL_BLIT_MAX_RECTS;
+        len / full * Self::VIRGL_BLIT_MAX_RECTS + (len % full).saturating_sub(HEADER_SIZE) / ITEM_SIZE
+    }
+
     pub fn virgl_blit(chan: &GpuChannel, context_id: Option<NonZero<u32>>, src: NonZero<u32>, dst: NonZero<u32>, delta: (i32, i32), rects: &[RECT], ring: Option<u8>, dma: &mut [u8]) -> Self {
         const HEADER_SIZE:    usize = size_of::<gpu::CmdSubmit3D>();
         const BODY_ITEM_SIZE: usize = size_of::<VirglResourceCopyRegion>();
