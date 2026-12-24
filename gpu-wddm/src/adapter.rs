@@ -3239,7 +3239,14 @@ impl Adapter {
 
                 let resource_id = chan.resource_create_3d(alloc_3d)?;
 
-                let allocation = Arc::try_new(Allocation::new(Some(resource_id), submit_3d, *alloc_3d)?)?;
+                let allocation = match Allocation::new(Some(resource_id), submit_3d, *alloc_3d).and_then(|a| Ok(Arc::try_new(a)?)) {
+                    Ok(allocation) => allocation,
+                    Err(e) => {
+                        // dxgkrnl does not destroy an allocation that it never got
+                        let _ = chan.resource_unref(resource_id);
+                        return Err(e);
+                    },
+                };
 
                 debug!("allocated 3d: {:?}", allocation);
                 alloc_info.EvictionSegmentSet = 1;
