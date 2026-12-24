@@ -2756,9 +2756,11 @@ impl QueueHandler {
         Ok(())
     }
 
-    pub fn ack_interrupt(&mut self) {
+    /// Acknowledges the interrupt. Returns whether it was the device's.
+    pub fn ack_interrupt(&mut self) -> bool {
         let irq: InterruptStatus = self.pci_transport.ack_interrupt().into();
         self.chan.data.irq_status.fetch_or(irq.bits(), Ordering::SeqCst);
+        !irq.is_empty()
     }
 
     pub fn kick(&self) {

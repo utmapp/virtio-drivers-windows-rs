@@ -2459,7 +2459,10 @@ impl Adapter {
             // TODO: should we implement MSI-X?
             todo!("MSI-X");
         } else {
-            state.queue_handler.ack_interrupt();
+            // The line can be shared. The interrupt of another device has to be left to that device's driver.
+            if !state.queue_handler.ack_interrupt() {
+                return false;
+            }
             state.queue_handler.dxgk_interface().queue_dpc();
 
             true
