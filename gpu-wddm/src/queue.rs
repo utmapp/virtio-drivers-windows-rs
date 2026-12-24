@@ -286,7 +286,11 @@ impl<const MAX_INLINE: usize> Into<Callback<MAX_INLINE>> for SubmitCommandCallba
             SubmitCommandCallback::DmaCompleted(engine, fence) => Callback::DmaCompleted(engine, fence),
             SubmitCommandCallback::DmaCompletedWithAllocations(engine, fence, allocs) => Callback::DmaCompletedWithAllocations(engine, fence, allocs),
             SubmitCommandCallback::DmaCompletedBatched(engine, fence, batch) => Callback::DmaCompletedBatched(engine, fence, batch),
-            SubmitCommandCallback::DmaCompletedHwQueue(hw_queue, fence) => Callback::DmaCompletedHwQueue(Arc::downgrade(&hw_queue), fence),
+            SubmitCommandCallback::DmaCompletedHwQueue(hw_queue, fence) => if hw_queue.context.device.writes_guest_memory() {
+                Callback::GuestWriteCompletedHwQueue(Arc::downgrade(&hw_queue), fence)
+            } else {
+                Callback::DmaCompletedHwQueue(Arc::downgrade(&hw_queue), fence)
+            },
         }
     }
 }
@@ -314,6 +318,9 @@ enum Callback<const MAX_INLINE: usize> {
     DmaCompletedWithAllocations(Engine, u32, AllocationsBatch),
     DmaCompletedBatched(Engine, u32, Arc<AllocationsBatch>),
     DmaCompletedHwQueue(Weak<HwQueue>, u64),
+    /// Of a hardware queue whose command buffers can write to memory of the guest
+    GuestWriteCompletedHwQueue(Weak<HwQueue>, u64),
+    GuestWriteCompleted,
     HwQueuePresentCompleted(Box<PresentCompletion>),
     VSyncCompleted(u32, ScanoutFlip),
     DisplayInfo,
@@ -1168,12 +1175,26 @@ impl<const Q: u16, const SIZE: usize, const IN: usize, const OUT: usize> Queue<Q
                 self.mark_free(i);
             },
 
-            Callback::DmaCompletedHwQueue(hw_queue, fence) => {
+            Callback::GuestWriteCompleted => {
+                chan.data.guest_writes.fetch_sub(1, Ordering::SeqCst);
+                self.mark_free(i);
+            },
+
+            callback @ (Callback::DmaCompletedHwQueue(..) | Callback::GuestWriteCompletedHwQueue(..)) => {
+                let (hw_queue, fence, writes_guest) = match callback {
+                    Callback::GuestWriteCompletedHwQueue(hw_queue, fence) => (hw_queue, fence, true),
+                    Callback::DmaCompletedHwQueue(hw_queue, fence) => (hw_queue, fence, false),
+                    _ => unreachable!(),
+                };
                 // The fence of a queue destroyed meanwhile is gone
                 if let Some(hw_queue) = hw_queue.upgrade() {
                     chan.data.notify_hw_queue(hw_queue, fence);
                 } else {
                     warn!("{}: hw queue {:?} is already destroyed", function!(), hw_queue.as_ptr());
+                }
+                // Only now: after a reset, dxgkrnl can free the memory of the fence
+                if writes_guest {
+                    chan.data.guest_writes.fetch_sub(1, Ordering::SeqCst);
                 }
 
                 self.mark_free(i);
@@ -1182,6 +1203,7 @@ impl<const Q: u16, const SIZE: usize, const IN: usize, const OUT: usize> Queue<Q
             Callback::HwQueuePresentCompleted(completion) => {
                 self.mark_free(i);
                 GpuChannel::complete_hw_queue_present(completion);
+                chan.data.guest_writes.fetch_sub(1, Ordering::SeqCst);
             },
 
             Callback::VSyncCompleted(scanout, flip) => {
@@ -1513,6 +1535,14 @@ struct GpuData {
     /// Allocations dxgkrnl has destroyed while the driver still used them. The queue handler destroys their
     /// resources once it has the last reference.
     destroyed: SpinMutex<Vec<Arc<Allocation>>>,
+
+    /// How often dxgkrnl has reset the adapter after a timeout. Held while it is notified about a context.
+    resets: RwLock<u32>,
+
+    /// What the host has not completed that can write to memory of the guest and that no engine's fence covers: presents
+    /// of hardware queues, and command buffers that were not submitted to an engine, of the devices whose
+    /// `writes_guest_memory` is true
+    guest_writes: AtomicU32,
 }
 
 impl GpuData {
@@ -1543,6 +1573,8 @@ impl GpuData {
             fence_submissions: SpinMutex::new(SmallVec::new()),
             display: SpinMutex::new(Weak::new()),
             destroyed: SpinMutex::new(Vec::new()),
+            resets: RwLock::new(0),
+            guest_writes: AtomicU32::new(0),
         }? NtStatus)
     }
 
@@ -1809,6 +1841,39 @@ impl GpuChannel {
 
     pub fn flips_pending(&self, scanout: u32) -> bool {
         self.data.flips_pending(scanout)
+    }
+
+    /// Whether the host has completed every packet of every engine and everything else that can write to memory of the
+    /// guest, and dxgkrnl knows it.
+    pub fn is_drained(&self) -> bool {
+        self.data.guest_writes.load(Ordering::SeqCst) == 0 && self.data.engines.iter().all(|engine| {
+            // Held until dxgkrnl has been told of the last completion and of a preemption that waited for it
+            let _pending = engine.pending_fences.lock();
+            engine.last_completed_fence.load(Ordering::SeqCst) == engine.last_submitted_fence.load(Ordering::SeqCst)
+                && engine.last_preemption_fence.load(Ordering::SeqCst) == 0
+        })
+    }
+
+    pub fn resets(&self) -> u32 {
+        *self.data.resets.read()
+    }
+
+    /// Dxgkrnl resets the adapter. It gives up every context there is, and hears of none of them after this.
+    pub fn reset(&self) {
+        *self.data.resets.write() += 1;
+    }
+
+    /// Notifies dxgkrnl, unless it has reset the adapter since the given count of resets. Runs `before` first, under the
+    /// same condition, and does not notify if that returns false.
+    pub fn notify_since_reset(&self, resets: u32, before: impl FnOnce() -> bool, interrupt: Interrupt) -> Result<(), NtStatus> {
+        let now = self.data.resets.read();
+        if *now == resets {
+            if !before() {
+                return Ok(());
+            }
+            self.data.interface.notify_interrupt_synchronized(interrupt)?;
+        }
+        Ok(())
     }
 
     /// Leaves a destroyed allocation that is still in use to the queue handler.
@@ -2267,10 +2332,20 @@ impl GpuChannel {
         Ok(())
     }
 
-    pub fn submit_async(&self, data: AlignedBox<[u8]>) -> Result<(), NtStatus> {
+    /// The callback of a command buffer that nobody waits for.
+    fn unwaited(&self, writes_guest: bool) -> Callback<CONTROL_RESPONSE_SIZE> {
+        if writes_guest {
+            self.data.guest_writes.fetch_add(1, Ordering::SeqCst);
+            Callback::GuestWriteCompleted
+        } else {
+            Callback::None
+        }
+    }
+
+    pub fn submit_async(&self, data: AlignedBox<[u8]>, writes_guest: bool) -> Result<(), NtStatus> {
         let input = MaybeInlineBuffer::Boxed { data };
         let output = MaybeInlineBuffer::try_new_zeroed::<gpu::CtrlHeader>()?;
-        let callback = Callback::None;
+        let callback = self.unwaited(writes_guest);
         self.control.request_async_buf(input, output, callback)
     }
 
@@ -2418,7 +2493,11 @@ impl GpuChannel {
             },
         }
 
-        self.control.request_async_buf(input, output, callback.into())
+        let callback = callback.into();
+        if matches!(callback, Callback::GuestWriteCompletedHwQueue(..)) {
+            self.data.guest_writes.fetch_add(1, Ordering::SeqCst);
+        }
+        self.control.request_async_buf(input, output, callback)
     }
 
     /// Sends a present of a hardware queue, whose commands are copied out of its DMA buffer. It completes when the host
@@ -2463,6 +2542,7 @@ impl GpuChannel {
         for (input, output) in buffers {
             self.control.queue_buf(input, output, Callback::None);
         }
+        self.data.guest_writes.fetch_add(1, Ordering::SeqCst);
         self.control.queue_buf(input, output, Callback::HwQueuePresentCompleted(completion));
 
         Ok(())
@@ -2480,7 +2560,7 @@ impl GpuChannel {
         }
     }
 
-    pub fn submit_command_buffer_with_fence(&self, engine: Engine, ctx_id: NonZero<u32>, ring: Option<u8>, data: &[u8]) -> Result<u64, NtStatus> {
+    pub fn submit_command_buffer_with_fence(&self, engine: Engine, ctx_id: NonZero<u32>, ring: Option<u8>, data: &[u8], writes_guest: bool) -> Result<u64, NtStatus> {
         trace!("{}: engine {:?}, ctx {}, ring {:?}, data {:?}", function!(), engine, ctx_id, ring, data);
 
         let hdr = gpu::CmdSubmit3D {
@@ -2491,7 +2571,7 @@ impl GpuChannel {
 
         let input = MaybeInlineBuffer::try_from_hdr_with_body(hdr, data)?;
         let output = MaybeInlineBuffer::try_new_zeroed::<gpu::CtrlHeader>()?;
-        Ok(self.control.queue_buf(input, output, Callback::None).unwrap_or_default())
+        Ok(self.control.queue_buf(input, output, self.unwaited(writes_guest)).unwrap_or_default())
     }
 
     pub fn get_edid(&self, scanout: u32) -> Result<Box<gpu::Edid>, NtStatus> {

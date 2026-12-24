@@ -2389,7 +2389,7 @@ impl Adapter {
                 let context = <Context as TaggedExt>::from_arc_handle_clone(escape.hContext).ok_or(STATUS::INVALID_PARAMETER)?;
                 let ctx_id = context.device.context().ok_or(STATUS::REINITIALIZATION_NEEDED)?;
 
-                let fence_id = state.queue_handler.chan.submit_command_buffer_with_fence(context.engine, ctx_id, hdr.ring(), data)?;
+                let fence_id = state.queue_handler.chan.submit_command_buffer_with_fence(context.engine, ctx_id, hdr.ring(), data, context.device.writes_guest_memory())?;
 
                 if data.len() > 0 && let Some(CapsetId::Venus) = context.device.capset() {
                     if let Some((cmd, body)) = data.split_at_checked(size_of::<u32>()) {
@@ -2544,6 +2544,26 @@ impl Adapter {
         } else {
             true
         }
+    }
+
+    /// Waits for the host to finish the work that can write to the guest's memory, before dxgkrnl frees that memory in
+    /// a reset: the work cannot be taken back. It also waits for every packet of an engine. The command buffers of
+    /// hardware queues and escapes may go on if they only use memory of the host, because they can take much longer.
+    pub fn wait_for_host(&self) -> Result<(), NtStatus> {
+        // DxgkDdiResetFromTimeout has to return within the five seconds of TdrDdiDelay
+        const TIMEOUT_MS: u64 = 4500;
+
+        let (start, freq) = ke_query_performance_counter();
+        while ke_query_performance_counter().0 - start < freq * TIMEOUT_MS / 1000 {
+            self.kick_queue_handler();
+            if check_state!(self)?.queue_handler.chan.is_drained() {
+                return Ok(());
+            }
+            let _ = wdm::ke_delay_execution_thread(wdm::NtTime::relative_ms(5));
+        }
+
+        error!("{}: the host does not answer", function!());
+        Err(NtStatus(STATUS::IO_TIMEOUT))
     }
 
     pub fn kick_queue_handler(&self) {

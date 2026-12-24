@@ -1782,15 +1782,24 @@ unsafe extern "C" fn collect_dbg_info(adapter: HANDLE, collect_dbg_info: *const 
 }
 
 unsafe extern "C" fn reset_from_timeout(adapter: HANDLE) -> NTSTATUS {
-    error!("{}: not implemented", function!());
+    warn!("{}", function!());
+    let gpu = check_handle!(adapter: Adapter);
 
-    STATUS::NOT_IMPLEMENTED.to_u32()
+    match gpu.wait_for_host() {
+        Ok(()) => {
+            if let Some(chan) = gpu.queue_channel() {
+                chan.reset();
+            }
+            STATUS::SUCCESS
+        },
+        Err(e) => e.0,
+    }.to_u32()
 }
 
 unsafe extern "C" fn restart_from_timeout(adapter: HANDLE) -> NTSTATUS {
-    error!("{}: not implemented", function!());
+    warn!("{}", function!());
 
-    STATUS::NOT_IMPLEMENTED.to_u32()
+    STATUS::SUCCESS.to_u32()
 }
 
 unsafe extern "C" fn control_interrupt2(adapter: HANDLE, interrupt_control: DXGKARG_CONTROLINTERRUPT2) -> NTSTATUS {

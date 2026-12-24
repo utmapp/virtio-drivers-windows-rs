@@ -223,6 +223,12 @@ impl Device {
         Some(self.context_internal(false)?.1)
     }
 
+    /// Whether the host can write to memory of the guest when it runs a command buffer of the device's virtio context.
+    /// Venus, Neptune and the native contexts only use memory of the host.
+    pub fn writes_guest_memory(&self) -> bool {
+        self.capset().is_some_and(|capset| !matches!(capset, CapsetId::Venus | CapsetId::Neptune | CapsetId::Drm))
+    }
+
     fn context_virgl(&self) -> Option<(NonZero<u32>, CapsetId)> {
         let main_context = self.main_context.read();
         let Some(main_context) = main_context.deref() else {
@@ -1129,8 +1135,10 @@ impl Device {
     pub fn context_submit_3d(&self, mut data: AlignedBox<[u8]>) -> Result<(), NtStatus> {
         let ctx_id = self.context_internal(false).ok_or(STATUS::REINITIALIZATION_NEEDED)?.0;
 
+        // Without a fence, the host answers before it has finished the work
+        let writes_guest = self.writes_guest_memory();
         let hdr = gpu::CmdSubmit3D {
-            header: self.chan.new_header(gpu::Command::SUBMIT_3D, false, Some(ctx_id), None),
+            header: self.chan.new_header(gpu::Command::SUBMIT_3D, writes_guest, Some(ctx_id), None),
             size: (data.len() - size_of::<gpu::CmdSubmit3D>()) as _,
             _padding: 0,
         };
@@ -1139,7 +1147,7 @@ impl Device {
 
         trace!("{}: resource alloc command submit: {:?}", function!(), data);
 
-        self.chan.submit_async(data)
+        self.chan.submit_async(data, writes_guest)
     }
 
     pub fn context_create_blob(&self, res_id: NonZero<u32>, blob_id: u64, mem: BlobMem, flags: BlobFlag, size: u64) -> Result<(), NtStatus> {
@@ -1210,18 +1218,33 @@ pub struct Context {
     //suspend_fence: AtomicU64,
     // TODO: thingbuf::StaticThingBuf<u64, 16> + KeEvent for wait-for-space
     suspend_fence: SegQueue<u64>,
+    /// How often dxgkrnl had reset the adapter when it created the context
+    resets: u32,
 }
 
 impl Context {
     fn new(device: Arc<Device>, engine: Engine, dxgk: HANDLE) -> Result<Arc<Context>, NtStatus> {
+        let resets = device.chan.resets();
         Ok(Arc::try_new(Context {
             tag: VIRTIO_GPU_CONTEXT_TAG,
+            resets,
             dxgk,
             device,
             engine,
             //suspend_fence: AtomicU64::new(0),
             suspend_fence: SegQueue::new(),
         })?)
+    }
+
+    /// Notifies dxgkrnl about the context, unless it has given the context up in a reset: it would crash.
+    fn notify(&self, interrupt: Interrupt) -> Result<(), NtStatus> {
+        self.device.chan.notify_since_reset(self.resets, || true, interrupt)
+    }
+
+    /// Raises a fence of a hardware queue with `raise` and notifies dxgkrnl if that returns true. Does neither after a
+    /// reset: the memory of the fence may be gone then.
+    fn signal_fence(&self, raise: impl FnOnce() -> bool) -> Result<(), NtStatus> {
+        self.device.chan.notify_since_reset(self.resets, raise, Interrupt::MonitoredFenceSignaled(self.engine))
     }
 
     pub fn suspend(&self, fence: u64) {
@@ -1239,7 +1262,7 @@ impl Context {
                 break;
             };
             debug!("{}: {:?}: suspend fence {}", function!(), self.dxgk, suspend_fence);
-            let _ = self.device.dxgk_interface().notify_interrupt_synchronized(Interrupt::SuspendContextCompleted(self.dxgk, suspend_fence));
+            let _ = self.notify(Interrupt::SuspendContextCompleted(self.dxgk, suspend_fence));
         }
     }
 
@@ -1370,11 +1393,12 @@ impl HwQueue {
     /// Completes a present on this queue. dxgkrnl gives each hardware queue a present fence besides its progress
     /// fence. It stays mapped until DxgkDdiDestroyHwQueue returns, and that call waits for our caller's reference.
     pub fn signal_present_fence(&self, fence_cpu_va: NonNull<u64>, value: u64) -> Result<(), NtStatus> {
-        // dxgkrnl sets the fence to u64::MAX when the device is lost, so it must not go backwards
-        let fence = unsafe { AtomicU64::from_ptr(fence_cpu_va.as_ptr()) };
-        fence.fetch_max(value, Ordering::SeqCst);
-        self.context.device.dxgk_interface().notify_interrupt_synchronized(Interrupt::MonitoredFenceSignaled(self.context.engine))?;
-        Ok(())
+        self.context.signal_fence(|| {
+            // dxgkrnl sets the fence to u64::MAX when the device is lost, so it must not go backwards
+            let fence = unsafe { AtomicU64::from_ptr(fence_cpu_va.as_ptr()) };
+            fence.fetch_max(value, Ordering::SeqCst);
+            true
+        })
     }
 
     pub fn last_submitted_fence(&self) -> u64 {
@@ -1404,23 +1428,25 @@ impl HwQueue {
 
     pub fn signal_queued_progress_fences(&self) -> Result<(), NtStatus> {
         if let Some((_, end)) = self.fence_signals.pop_range().map(RangeInclusive::into_inner) {
-            let fence_cpu_va = self.get_fence_cpu_va();
-            let current = fence_cpu_va.load(Ordering::SeqCst);
-            trace!("{}: {:?}: pop {} (current {})", function!(), self.context.dxgk, end, current);
-            if current > end {
-                if current == u64::MAX {
-                    error!("{}: device lost", function!());
-                    return Ok(());
-                } else {
-                    // WTF
-                    panic!("{}: fence rewinding is not supported: {} > {}", function!(), current, end);
-                }
-            }
-
-            // dxgkrnl can set it to u64::MAX at any time
-            fence_cpu_va.fetch_max(end, Ordering::SeqCst);
             // TODO: maybe hold off signals while the context is suspended?
-            self.context.device.dxgk_interface().notify_interrupt_synchronized(Interrupt::MonitoredFenceSignaled(self.context.engine))?;
+            self.context.signal_fence(|| {
+                let fence_cpu_va = self.get_fence_cpu_va();
+                let current = fence_cpu_va.load(Ordering::SeqCst);
+                trace!("{}: {:?}: pop {} (current {})", function!(), self.context.dxgk, end, current);
+                if current > end {
+                    if current == u64::MAX {
+                        error!("{}: device lost", function!());
+                        return false;
+                    } else {
+                        // WTF
+                        panic!("{}: fence rewinding is not supported: {} > {}", function!(), current, end);
+                    }
+                }
+
+                // dxgkrnl can set it to u64::MAX at any time
+                fence_cpu_va.fetch_max(end, Ordering::SeqCst);
+                true
+            })?;
         } else {
             trace!("{}: {:?}: queued: {:?}", function!(), self.context.dxgk, self.fence_signals);
         }
