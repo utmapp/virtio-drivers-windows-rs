@@ -1095,7 +1095,11 @@ impl<const Q: u16, const SIZE: usize, const IN: usize, const OUT: usize> Queue<Q
             }
 
             Callback::FreeResourceId(id) => {
-                chan.data.resource_id.free(id.get());
+                if done {
+                    chan.data.resource_id.free(id.get());
+                } else {
+                    error!("{}: resource {} still exists, never using its id again", function!(), id);
+                }
                 self.mark_free(i);
             },
 
@@ -1120,7 +1124,11 @@ impl<const Q: u16, const SIZE: usize, const IN: usize, const OUT: usize> Queue<Q
             },
 
             Callback::FreeContextId(id) => {
-                chan.data.context_id.free(id.get());
+                if done {
+                    chan.data.context_id.free(id.get());
+                } else {
+                    error!("{}: context {} still exists, never using its id again", function!(), id);
+                }
                 self.mark_free(i);
             },
 
@@ -2108,7 +2116,6 @@ impl GpuChannel {
         let resp: gpu::CtrlHeader = self.control.request_blocking(cmd, self)?;
         map_virtio_error!(resp.check_type(gpu::Command::OK_NODATA)).inspect_err(|_| {
             warn!("{}: failed to transfer resource 2d {}", function!(), resource_id.get());
-            self.data.resource_id.free(resource_id.get())
         })?;
 
         Ok(())

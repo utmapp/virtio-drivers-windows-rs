@@ -1985,7 +1985,10 @@ impl Framebuffer {
             id,
         };
 
-        framebuffer.transfer_to_host(chan)?;
+        if let Err(e) = framebuffer.transfer_to_host(chan) {
+            let _ = framebuffer.destroy(chan).inspect_err(|e| error!("{}: failed to destroy the framebuffer: {:?}", function!(), e));
+            return Err(e);
+        }
 
         Ok(framebuffer)
     }
