@@ -1853,43 +1853,37 @@ impl VidPnOutput {
         Ok(())
     }
 
-    pub fn update_cursor_bgra(&self, scanout: u32, chan: &GpuChannel, x_hot: u32, y_hot: u32, pixels: &[u8], stride: usize) -> Result<(), NtStatus> {
+    fn update_cursor(&self, scanout: u32, chan: &GpuChannel, x_hot: u32, y_hot: u32, write: impl FnOnce(&mut Cursor)) -> Result<(), NtStatus> {
         self.async_cursor_transfer.wait_exp(chan, Some(1_000))?;
         let mut cursor = self.cursor.lock();
 
-        if let Some(cursor) = cursor.as_mut() {
-            cursor.set_hotspot(x_hot, y_hot);
-        } else {
-            *cursor = Some(Cursor::try_new(chan, 64, 64, x_hot, y_hot, 0, 0)?);
-        }
-        cursor.as_mut().unwrap().write_bgra(pixels, stride);
-        cursor.as_ref().unwrap().transfer_and_update_async(chan, &self.async_cursor_transfer, scanout)
+        let cursor = match cursor.as_mut() {
+            Some(cursor) => {
+                cursor.set_hotspot(x_hot, y_hot);
+                Ok(cursor)
+            },
+            None => Cursor::try_new(chan, 64, 64, x_hot, y_hot, 0, 0).map(|new| cursor.insert(new)),
+        };
+
+        cursor.and_then(|cursor| {
+            write(cursor);
+            cursor.transfer_and_update_async(chan, &self.async_cursor_transfer, scanout)
+        }).inspect_err(|_| {
+            // No transfer is queued that would set it, and the next shape waits for it
+            self.async_cursor_transfer.set();
+        })
+    }
+
+    pub fn update_cursor_bgra(&self, scanout: u32, chan: &GpuChannel, x_hot: u32, y_hot: u32, pixels: &[u8], stride: usize) -> Result<(), NtStatus> {
+        self.update_cursor(scanout, chan, x_hot, y_hot, |cursor| cursor.write_bgra(pixels, stride))
     }
 
     pub fn update_cursor_mono(&self, scanout: u32, chan: &GpuChannel, x_hot: u32, y_hot: u32, mask: &[u8], stride: usize) -> Result<(), NtStatus> {
-        self.async_cursor_transfer.wait_exp(chan, Some(1_000))?;
-        let mut cursor = self.cursor.lock();
-
-        if let Some(cursor) = cursor.as_mut() {
-            cursor.set_hotspot(x_hot, y_hot);
-        } else {
-            *cursor = Some(Cursor::try_new(chan, 64, 64, x_hot, y_hot, 0, 0)?);
-        }
-        cursor.as_mut().unwrap().write_mono(mask, stride);
-        cursor.as_ref().unwrap().transfer_and_update_async(chan, &self.async_cursor_transfer, scanout)
+        self.update_cursor(scanout, chan, x_hot, y_hot, |cursor| cursor.write_mono(mask, stride))
     }
 
     pub fn update_cursor_masked_color(&self, scanout: u32, chan: &GpuChannel, x_hot: u32, y_hot: u32, masked_color: &[u8], stride: usize) -> Result<(), NtStatus> {
-        self.async_cursor_transfer.wait_exp(chan, Some(1_000))?;
-        let mut cursor = self.cursor.lock();
-
-        if let Some(cursor) = cursor.as_mut() {
-            cursor.set_hotspot(x_hot, y_hot);
-        } else {
-            *cursor = Some(Cursor::try_new(chan, 64, 64, x_hot, y_hot, 0, 0)?);
-        }
-        cursor.as_mut().unwrap().write_masked_color(masked_color, stride);
-        cursor.as_ref().unwrap().transfer_and_update_async(chan, &self.async_cursor_transfer, scanout)
+        self.update_cursor(scanout, chan, x_hot, y_hot, |cursor| cursor.write_masked_color(masked_color, stride))
     }
 
     pub fn scanout(scanout: u32, chan: &GpuChannel, alloc: &Allocation, flip: ScanoutFlip) -> Result<(), NtStatus> {
@@ -1962,20 +1956,12 @@ pub struct Framebuffer {
 
 impl Framebuffer {
     pub fn try_new(chan: &GpuChannel, width: u32, height: u32, format: gpu::Format) -> Result<Self, NtStatus> {
-        let id = chan.resource_create_2d(width, height, format)?;
         let size = (width as usize) * (height as usize) * format.stride();
         let pixels = {
             let data = Box::<[u8], _>::try_new_zeroed_slice_in(size, AlignedAlloc)?;
             unsafe { data.assume_init() }
         };
-
-        {
-            let attach_pages = Command::attach_backing_dma_len(size.div_ceil(PAGE_SIZE as usize)).div_ceil(PAGE_SIZE as usize);
-            let dma = Dma::<DxgkInterface>::new(attach_pages, BufferDirection::DriverToDevice, false)?;
-            let dmabuf = unsafe { dma.raw_slice().as_mut() };
-            let cmd = Command::attach_backing_box(chan, id, &pixels, dmabuf);
-            chan.submit_command_sync(&cmd)?;
-        }
+        let id = chan.resource_create_2d(width, height, format)?;
 
         let framebuffer = Self {
             width,
@@ -1985,12 +1971,26 @@ impl Framebuffer {
             id,
         };
 
+        if let Err(e) = framebuffer.attach(chan) {
+            // The host does not have the pixels
+            let _ = chan.resource_unref(framebuffer.id);
+            return Err(e);
+        }
+
         if let Err(e) = framebuffer.transfer_to_host(chan) {
             let _ = framebuffer.destroy(chan).inspect_err(|e| error!("{}: failed to destroy the framebuffer: {:?}", function!(), e));
             return Err(e);
         }
 
         Ok(framebuffer)
+    }
+
+    fn attach(&self, chan: &GpuChannel) -> Result<(), NtStatus> {
+        let attach_pages = Command::attach_backing_dma_len(self.pixels.len().div_ceil(PAGE_SIZE as usize)).div_ceil(PAGE_SIZE as usize);
+        let dma = Dma::<DxgkInterface>::new(attach_pages, BufferDirection::DriverToDevice, false)?;
+        let dmabuf = unsafe { dma.raw_slice().as_mut() };
+        let cmd = Command::attach_backing_box(chan, self.id, &self.pixels, dmabuf);
+        chan.submit_command_sync(&cmd)
     }
 
     // TODO: partial transfers
@@ -2006,8 +2006,12 @@ impl Framebuffer {
     }
 
     pub fn destroy(self, chan: &GpuChannel) -> Result<(), NtStatus> {
-        chan.resource_detach_backing(self.id)?;
+        let detached = chan.resource_detach_backing(self.id);
+        if detached.is_err() {
+            // The host may still have the pages
+            core::mem::forget(self.pixels);
+        }
         chan.resource_unref(self.id)?;
-        Ok(())
+        detached
     }
 }
