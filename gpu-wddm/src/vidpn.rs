@@ -980,7 +980,8 @@ pub struct RefreshRate {
 }
 
 impl RefreshRate {
-    /// 60 Hz, as the driver has always reported it, for a host that gives no rate.
+    /// 60 Hz, for a scanout without an EDID or with one that has no usable timing. A QEMU display that does not know its
+    /// rate does not get here: QEMU writes 75 Hz into the EDID then.
     pub const DEFAULT: Self = Self { numerator: 148500000, denominator: 2475000 };
 
     /// The rate of a timing whose pixel clock is a whole number of `clock_unit` Hz; None for one
