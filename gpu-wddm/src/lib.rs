@@ -158,6 +158,8 @@ pub unsafe extern "C" fn driver_entry(
     driver: *mut DRIVER_OBJECT,
     registry_path: *mut UNICODE_STRING,
 ) -> NTSTATUS {
+    WdkAllocator::init_reserve();
+
     //logger::init(log::LevelFilter::Trace).unwrap();
     logger::init(log::LevelFilter::Warn).unwrap();
 
@@ -309,6 +311,8 @@ pub unsafe extern "C" fn driver_entry(
 
     if !status.is_success() {
         error!("failed to initialize: {:x?}", status);
+        logger::deinit();
+        WdkAllocator::free_reserve();
     } else {
         trace!("successful dxgk init");
     }
@@ -319,6 +323,7 @@ pub unsafe extern "C" fn driver_entry(
 unsafe extern "C" fn unload() {
     warn!("unloading VirtIO GPU driver");
     logger::deinit();
+    WdkAllocator::free_reserve();
 }
 
 unsafe extern "C" fn add_device(device: *mut DEVICE_OBJECT, adapter: *mut HANDLE) -> NTSTATUS {

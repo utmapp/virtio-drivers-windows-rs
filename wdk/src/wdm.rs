@@ -34,6 +34,7 @@ use core::{
 
 extern crate alloc;
 
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use alloc::boxed::Box;
 
 use pin_init::*;
@@ -110,7 +111,91 @@ const POOL_FLAG_NON_PAGED:     u64 = 0x0000000000000040u64;
 
 const DEFAULT_ALIGN: usize = size_of::<*mut u8>() * 2;
 
+/// Memory set aside for when Windows has none to give. Most small allocations of the driver cannot report a failure:
+/// they would end in a bugcheck. A shortage usually passes, and then the blocks come back.
+struct Reserve<const BLOCK: usize, const WORDS: usize> {
+    base: AtomicPtr<u8>,
+    used: [AtomicU64; WORDS],
+}
+
+impl<const BLOCK: usize, const WORDS: usize> Reserve<BLOCK, WORDS> {
+    const SIZE: usize = BLOCK * WORDS * u64::BITS as usize;
+    // A pool allocation of this size starts at a page
+    const ALIGN: usize = if BLOCK < PAGE_SIZE as usize { BLOCK } else { PAGE_SIZE as usize };
+
+    const fn new() -> Self {
+        Self {
+            base: AtomicPtr::new(null_mut()),
+            used: [const { AtomicU64::new(0) }; WORDS],
+        }
+    }
+
+    fn init(&self) {
+        let base = unsafe { ExAllocatePool2(POOL_FLAG_UNINITIALIZED | POOL_FLAG_NON_PAGED, Self::SIZE as _, ALLOC_TAG) };
+        self.base.store(base as _, Ordering::Release);
+    }
+
+    fn deinit(&self) {
+        let base = self.base.swap(null_mut(), Ordering::AcqRel);
+        if !base.is_null() {
+            unsafe { ExFreePoolWithTag(base as _, ALLOC_TAG); }
+        }
+    }
+
+    fn alloc(&self, layout: &Layout) -> *mut u8 {
+        let base = self.base.load(Ordering::Acquire);
+        if base.is_null() || layout.size() > BLOCK || layout.align() > Self::ALIGN {
+            return null_mut();
+        }
+        for (i, word) in self.used.iter().enumerate() {
+            let mut used = word.load(Ordering::Relaxed);
+            while used != u64::MAX {
+                let bit = used.trailing_ones();
+                match word.compare_exchange_weak(used, used | 1 << bit, Ordering::Acquire, Ordering::Relaxed) {
+                    Ok(_) => return unsafe { base.add((i * u64::BITS as usize + bit as usize) * BLOCK) },
+                    Err(now) => used = now,
+                }
+            }
+        }
+        null_mut()
+    }
+
+    /// Takes a block back. Returns false if ptr is none of the reserve's.
+    fn dealloc(&self, ptr: *mut u8) -> bool {
+        let base = self.base.load(Ordering::Acquire) as usize;
+        if base == 0 || !(base..base + Self::SIZE).contains(&(ptr as usize)) {
+            return false;
+        }
+        let block = (ptr as usize - base) / BLOCK;
+        self.used[block / u64::BITS as usize].fetch_and(!(1 << (block % u64::BITS as usize)), Ordering::Release);
+        true
+    }
+}
+
+static SMALL_RESERVE: Reserve<1024, 2> = Reserve::new();
+/// The queues of commands grow by about 12 KiB at a time
+static LARGE_RESERVE: Reserve<16384, 1> = Reserve::new();
+/// Commands for the host that are not small. They have a reserve of their own, so that they cannot use up the others: they
+/// can report a failure, but a command buffer that is not submitted is a bugcheck too. Larger ones have none.
+static PAGE_RESERVE: Reserve<4096, 1> = Reserve::new();
+
 pub struct WdkAllocator;
+
+impl WdkAllocator {
+    /// To call before the driver allocates anything else.
+    pub fn init_reserve() {
+        SMALL_RESERVE.init();
+        LARGE_RESERVE.init();
+        PAGE_RESERVE.init();
+    }
+
+    /// To call when nothing the driver allocated is left.
+    pub fn free_reserve() {
+        SMALL_RESERVE.deinit();
+        LARGE_RESERVE.deinit();
+        PAGE_RESERVE.deinit();
+    }
+}
 
 fn default_layout_alignment_ok(layout: &Layout) -> bool {
     layout.align() <= if layout.size() < PAGE_SIZE as _ { DEFAULT_ALIGN } else { PAGE_SIZE as _ }
@@ -144,12 +229,20 @@ unsafe impl GlobalAlloc for WdkAllocator {
             p
         };
         if ptr.is_null() {
-            return core::ptr::null_mut();
+            if layout.align() >= PAGE_SIZE as usize {
+                return PAGE_RESERVE.alloc(&layout);
+            }
+            let ptr = SMALL_RESERVE.alloc(&layout);
+            return if ptr.is_null() { LARGE_RESERVE.alloc(&layout) } else { ptr };
         }
         ptr as _
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if SMALL_RESERVE.dealloc(ptr) || LARGE_RESERVE.dealloc(ptr) || PAGE_RESERVE.dealloc(ptr) {
+            return;
+        }
+
         let p = if default_layout_alignment_ok(&layout) {
             ptr as _
         } else {
