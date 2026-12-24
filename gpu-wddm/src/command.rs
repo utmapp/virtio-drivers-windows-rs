@@ -459,7 +459,12 @@ impl Command {
             slice_from_raw_parts_mut(addr, n_pages)
         };
 
-        let phys_pages = &mdl.physical_pages()[offset..];
+        // The MDL can describe more pages than are mapped. The host takes what it gets for the start of the resource.
+        let phys_pages = mdl.physical_pages();
+        if offset != 0 || n_pages != phys_pages.len() {
+            error!("{}: only pages {}+{} of {} are mapped for resource {}", function!(), offset, n_pages, phys_pages.len(), res_id);
+        }
+        let phys_pages = &phys_pages[offset..offset + n_pages];
         for (i, phys_page) in phys_pages.iter().enumerate() {
             entries[i] = gpu::MemEntry {
                 addr: phys_page * (PAGE_SIZE as u64),
