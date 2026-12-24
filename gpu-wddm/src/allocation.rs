@@ -548,6 +548,7 @@ impl DeviceSpecificAllocation {
         } else {
             trace!("{}: attaching {} to shadow virgl context", function!(), res_id);
             device.context_attach_virgl(res_id).inspect_err(|e| {
+                self.virgl.store(false, Ordering::SeqCst);
                 error!("{}: failed to attach to shadow virgl: {:?}", function!(), alloc);
                 error!("{}: device: {:?}", function!(), device);
             })?;
