@@ -1347,6 +1347,21 @@ impl FlipTimer {
         Ok(self.timer.start_periodic(timeout, true)?)
     }
 
+    /// The line a display of so many lines would be at, or None in the vertical blank. The host reports no scan
+    /// position, so it follows from the time to the next vsync, with a twentieth of a frame as the vertical blank.
+    pub fn scan_line(&self, height: u32) -> Option<u32> {
+        let frame = self.inner.frame_time;
+        let blank = frame / 20;
+
+        let (now_ts, freq) = ke_query_performance_counter();
+        let now = NtTime::performance_counter(now_ts, freq).0?;
+        let next_vsync = self.inner.vsync_timestamp.load(Ordering::Acquire);
+
+        // The vertical blank begins with the vsync
+        let position = (now - next_vsync).rem_euclid(frame) - blank;
+        (position >= 0).then(|| (position * height as i64 / (frame - blank)) as u32)
+    }
+
     pub fn stop(&self) -> Result<(), NtStatus> {
         self.inner.vsync_timestamp.store(0, Ordering::Release);
         self.timer.cancel();

@@ -3319,6 +3319,14 @@ impl Adapter {
             .unwrap_or(RefreshRate::DEFAULT)
     }
 
+    /// The line of a target that is being scanned out, or None in the vertical blank.
+    pub fn scan_line(&self, target: u32) -> Result<Option<u32>, NtStatus> {
+        let state = check_state!(self)?;
+        let output = state.outputs.get(target as usize).and_then(|output| output.as_ref()).ok_or(STATUS::INVALID_PARAMETER)?;
+        let height = output.current_mode.as_ref().unwrap_or(&output.modes[0]).height;
+        Ok(self.flip_timer.as_ref().and_then(|flip_timer| flip_timer.scan_line(height)))
+    }
+
     pub fn num_scanouts(&self) -> Result<u8, NtStatus> {
         trace!("{}", function!());
 
