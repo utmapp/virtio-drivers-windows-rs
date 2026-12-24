@@ -72,6 +72,17 @@ pub struct VirtQueue<H: Hal, const SIZE: usize> {
     indirect_lists: [Option<NonNull<[Descriptor]>>; SIZE],
 }
 
+/// The device has to be reset before: it can still use the descriptors of what it has not finished.
+impl<H: Hal, const SIZE: usize> Drop for VirtQueue<H, SIZE> {
+    fn drop(&mut self) {
+        #[cfg(feature = "alloc")]
+        for list in self.indirect_lists.iter_mut().filter_map(Option::take) {
+            // SAFETY: `add_indirect` allocated and leaked it, and `recycle_descriptors` has not taken it back.
+            drop(unsafe { Box::from_raw(list.as_ptr()) });
+        }
+    }
+}
+
 impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
     const SIZE_OK: () = assert!(SIZE.is_power_of_two() && SIZE <= u16::MAX as usize);
 
