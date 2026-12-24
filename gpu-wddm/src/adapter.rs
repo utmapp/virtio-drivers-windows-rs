@@ -1210,6 +1210,8 @@ pub struct Adapter {
     device: NonNull<UnsafeCell<DEVICE_OBJECT>>,
     state: InitOption<AdapterState>,
     flip_timer: Option<FlipTimer>,
+    /// The interrupt routine and the DPC must not use the state any more: it is about to go.
+    stopping: AtomicBool,
 }
 
 pub const PAGING_DMA_BUFFER_SIZE: u32 = 128 * 1024;
@@ -1530,6 +1532,7 @@ impl Adapter {
             device: device,
             state <- InitOption::none(),
             flip_timer: None,
+            stopping: AtomicBool::new(false),
         }? NtStatus)
     }
 
@@ -1636,6 +1639,7 @@ impl Adapter {
 
     pub fn start(&mut self, start_info: &DXGK_START_INFO, interface: DXGKRNL_INTERFACE) -> Result<u8, NtStatus> {
         trace!("{}", function!());
+        self.stopping.store(false, Ordering::SeqCst);
         let device_function = self.get_pci_bus_info()?;
 
         let interface = DxgkInterface {
@@ -2408,6 +2412,37 @@ impl Adapter {
         }
     }
 
+    /// Resets the device and waits until neither the interrupt routine nor the DPC uses the state.
+    fn stop_interrupts(&mut self) {
+        // Runs while the interrupt routine cannot. The reset comes first: the line stays asserted for as long as
+        // nothing reads the interrupt status, and the interrupt routine does not do that any more from here on.
+        extern "C" fn stop_interrupt_routine(adapter: PVOID) -> BOOLEAN {
+            let adapter = unsafe { &mut *(adapter as *mut Adapter) };
+            if let Some(state) = adapter.state.as_mut() {
+                state.queue_handler.reset_device();
+            }
+            adapter.stopping.store(true, Ordering::SeqCst);
+            true as _
+        }
+
+        let adapter = self as *mut Self as PVOID;
+        let Some(state) = self.state.as_ref() else {
+            return;
+        };
+        if let Err(e) = state.queue_handler.dxgk_interface().synchronize_execution(stop_interrupt_routine, adapter, 0) {
+            error!("{}: failed to synchronize with the interrupt routine: {:?}", function!(), e);
+            stop_interrupt_routine(adapter);
+        }
+        let (start, freq) = ke_query_performance_counter();
+        while !state.queue_handler.is_reset() && ke_query_performance_counter().0 - start < freq {
+            let _ = wdm::ke_delay_execution_thread(wdm::NtTime::relative_ms(1));
+        }
+        if !state.queue_handler.is_reset() {
+            error!("{}: the device does not finish its reset", function!());
+        }
+        wdm::ke_flush_queued_dpcs();
+    }
+
     pub fn stop(&mut self) -> Result<(), NtStatus> {
         trace!("{}", function!());
 
@@ -2419,6 +2454,7 @@ impl Adapter {
         if let Some(state) = self.state.as_ref() {
             state.queue_handler.chan.clear_display();
         }
+        self.stop_interrupts();
         // take would overflow the stack lol, safe language btw
         self.state.clear();
 
@@ -2456,6 +2492,9 @@ impl Adapter {
 
     pub fn handle_interrupt(&mut self, msg: u32) -> bool {
         //trace!("{}", function!());
+        if self.stopping.load(Ordering::SeqCst) {
+            return false;
+        }
         let Ok(state) = check_state_mut!(self) else {
             return false;
         };
@@ -2476,6 +2515,9 @@ impl Adapter {
 
     pub fn handle_dpc(&self) {
         //trace!("{}", function!());
+        if self.stopping.load(Ordering::SeqCst) {
+            return;
+        }
         let Ok(state) = check_state!(self) else {
             return;
         };

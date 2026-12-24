@@ -231,6 +231,12 @@ pub fn ke_delay_execution_thread(mut timeout: NtTime) -> Result<(), winresult::N
     Ok(())
 }
 
+/// Waits for the DPCs that are queued or running on any processor.
+pub fn ke_flush_queued_dpcs() {
+    assert_irql!(== PASSIVE_LEVEL);
+    unsafe { KeFlushQueuedDpcs(); }
+}
+
 pub fn ke_get_current_irql() -> u32 {
     unsafe { KeGetCurrentIrql() as u32 }
 }

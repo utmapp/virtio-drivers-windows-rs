@@ -70,6 +70,7 @@ use virtio_drivers::{
             PciTransport,
             bus::*,
         },
+        DeviceStatus,
         DeviceType,
         Transport,
     },
@@ -2785,6 +2786,21 @@ impl QueueHandler {
         self.thread.start(thread_routine, context)?;
 
         Ok(())
+    }
+
+    /// Resets the device, which also takes back its interrupt.
+    pub fn reset_device(&mut self) {
+        self.pci_transport.set_status(DeviceStatus::empty());
+        // The status reads 0 once the device is reset. Do not wait long for it at the interrupt's IRQL.
+        for _ in 0..1000 {
+            if self.is_reset() {
+                break;
+            }
+        }
+    }
+
+    pub fn is_reset(&self) -> bool {
+        self.pci_transport.get_status().is_empty()
     }
 
     /// Acknowledges the interrupt. Returns whether it was the device's.
