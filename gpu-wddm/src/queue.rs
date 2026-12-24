@@ -2727,7 +2727,15 @@ impl QueueHandler {
         let event_idx = negotiated_features.contains(gpu::Features::RING_EVENT_IDX);
 
         init_scope(move || {
-            let data = Arc::try_init(GpuData::new(interface, shmem))?;
+            let data = match Arc::try_init(GpuData::new(interface, shmem)) {
+                Ok(data) => data,
+                Err(e) => {
+                    // The transport would reset the device, but its registers were unmapped with the interface. The
+                    // device has no queues yet, and the next start resets it.
+                    core::mem::forget(pci_transport);
+                    return Err(e.into());
+                },
+            };
 
             Ok(init!(Self {
                 control <- ControlQueue::new(&mut pci_transport, access_platform, indirect, event_idx, data.fence.clone()),
