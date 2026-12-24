@@ -806,6 +806,9 @@ impl DxgkInterface {
                 error!("{}: DxgkCb{{Get,Acquire}}HandleData returned NULL for device-specific alloc handle {:X?}. Is it NOT device-specific?", function!(), handle);
                 None
             } else {
+                // The allocation can be destroyed as soon as its handle is released, so take a reference first
+                let alloc = TaggedExt::from_arc_handle_clone(alloc);
+
                 if !release.is_null() {
                     let release_data = DXGKARGCB_RELEASEHANDLEDATA {
                         ReleaseHandle: release,
@@ -814,7 +817,7 @@ impl DxgkInterface {
                     dxgk_call_no_handle!(<= APC_LEVEL | self.DxgkCbReleaseHandleData(release_data));
                 }
 
-                TaggedExt::from_arc_handle_clone(alloc)
+                alloc
             }
         } else {
             TaggedExt::from_arc_handle_clone(alloc)
@@ -837,6 +840,9 @@ impl DxgkInterface {
                 error!("{}: DxgkCb{{Get,Acquire}}HandleData returned NULL for alloc handle {:X?}. Is it device-specific alloc?", function!(), handle);
                 None
             } else {
+                // The allocation can be destroyed as soon as its handle is released, so take a reference first
+                let alloc = TaggedExt::from_arc_handle_clone(alloc);
+
                 if !release.is_null() {
                     let release_data = DXGKARGCB_RELEASEHANDLEDATA {
                         ReleaseHandle: release,
@@ -845,7 +851,7 @@ impl DxgkInterface {
                     dxgk_call_no_handle!(<= APC_LEVEL | self.DxgkCbReleaseHandleData(release_data));
                 }
 
-                TaggedExt::from_arc_handle_clone(alloc)
+                alloc
             }
         } else {
             TaggedExt::from_arc_handle_clone(alloc)
