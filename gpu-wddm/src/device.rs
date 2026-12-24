@@ -180,6 +180,10 @@ impl Device {
     }
 
     pub fn init_context(&self, supported_capsets: CapsetMask, params: &ContextInit) -> Result<(), NtStatus> {
+        // It comes from user mode, so it may be none of the enum's values
+        let capset_id = unsafe { (&raw const params.capset_id).cast::<u32>().read_unaligned() };
+        CapsetId::try_from(capset_id).inspect_err(|_| error!("{}: unknown capset: {}", function!(), capset_id))?;
+
         if !supported_capsets.contains(params.capset_id.into()) {
             error!("unsupported capset: {:?}", { params.capset_id });
             return Err(NtStatus(STATUS::NOT_SUPPORTED));
@@ -187,6 +191,7 @@ impl Device {
 
         if self.main_context.read().is_some() {
             error!("{}: device already has a virtio context initialized: {:?}", function!(), self);
+            return Err(NtStatus(STATUS::INVALID_DEVICE_STATE));
         }
 
         let context = VirtioContext::try_new(self.chan.clone(), params.capset_id, params.debug_name())?;
@@ -531,6 +536,14 @@ impl Device {
             return Err(NtStatus(STATUS::REINITIALIZATION_NEEDED));
         };
 
+        // A layout comes from user mode, and the blit context takes only one plane
+        for alloc in [&src_alloc, &dst_alloc] {
+            if let VirtioResource::Blob { layout: Some(layout), .. } = alloc.resource() && layout.num_planes != 1 {
+                error!("{}: cannot blit {} planes: {:?}", function!(), layout.num_planes, alloc);
+                return Err(NtStatus(STATUS::INVALID_HANDLE));
+            }
+        }
+
         let src_id = src.ensure_virgl_attached().inspect_err(|e|
             error!("{}: failed to attach to virgl: {:?}", function!(), src_alloc)
         )?;
@@ -680,6 +693,10 @@ impl Device {
         let dma_priv = match microseh::try_seh(|| -> Result<CommandDmaPrivate, NtStatus> {
             let patchloc_in = slice_from_raw_parts(render.pPatchLocationListIn, render.PatchLocationListInSize as _);
 
+            if render.PatchLocationListInSize > render.PatchLocationListOutSize {
+                error!("{}: {} patch locations, but only space for {}", function!(), render.PatchLocationListInSize, render.PatchLocationListOutSize);
+                return Err(NtStatus(STATUS::INVALID_PARAMETER));
+            }
             render.PatchLocationListOutSize = render.PatchLocationListInSize;
             let patchloc_out = slice_from_raw_parts_mut(render.pPatchLocationListOut, render.PatchLocationListOutSize as _);
 
@@ -737,6 +754,11 @@ impl Device {
                 })?;
                 command_offset += size_of::<CommandHeaderRaw>();
 
+                if hdr.size as usize > command.len() - command_offset {
+                    error!("{}: command validation failed: {} bytes, but only {} are left", function!(), { hdr.size }, command.len() - command_offset);
+                    return Err(NtStatus(STATUS::INVALID_PARAMETER));
+                }
+
                 let hdr = hdr.try_as_hdr().map_err(|e| {
                     error!("{}: command validation failed: {}", function!(), e);
                     STATUS::INVALID_PARAMETER
@@ -761,7 +783,7 @@ impl Device {
                         return Err(NtStatus(STATUS::INVALID_HANDLE));
                     },
                     CommandBody::Submit(data) => {
-                        let is_virgl = matches!(self.context_internal(false).unwrap().1, CapsetId::Virgl | CapsetId::Virgl2);
+                        let is_virgl = matches!(self.context_internal(false).ok_or(STATUS::INVALID_PARAMETER)?.1, CapsetId::Virgl | CapsetId::Virgl2);
 
                         if false && is_virgl {
                             let mut offset = 0;

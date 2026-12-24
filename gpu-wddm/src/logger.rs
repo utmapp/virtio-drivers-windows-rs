@@ -153,7 +153,8 @@ impl<const MAX_LEN: usize> Write for BufferWriter<MAX_LEN> {
 impl<const MAX_LEN: usize> BufferWriter<MAX_LEN> {
     pub fn as_str(&self) -> &str {
         let bytes = &self.buf[..self.len as usize];
-        str::from_utf8(&bytes).unwrap()
+        // A string that was cut may end within a character
+        str::from_utf8(bytes).unwrap_or_else(|e| str::from_utf8(&bytes[..e.valid_up_to()]).unwrap())
     }
 }
 

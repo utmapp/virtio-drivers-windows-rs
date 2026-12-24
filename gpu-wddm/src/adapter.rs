@@ -2258,8 +2258,10 @@ impl Adapter {
 
             ESCAPE_RESOURCE_BUSY_TAG => {
                 let res_busy = check_buffer_size!(escape.pPrivateDriverData, escape.PrivateDriverDataSize, ResourceBusy)?;
+                // It comes from user mode, so it may be neither of the values of a bool
+                let wait = unsafe { (&raw const res_busy.wait).cast::<u8>().read() } != 0;
                 let alloc = state.queue_handler.dxgk_interface().allocation_from_handle(res_busy.handle).ok_or(STATUS::INVALID_HANDLE)?;
-                trace!("{}: <enter> res busy (wait {}) for allocation {:?}: {}", function!(), res_busy.wait, alloc, alloc.is_busy());
+                trace!("{}: <enter> res busy (wait {}) for allocation {:?}: {}", function!(), wait, alloc, alloc.is_busy());
                 let handle = unsafe { res_busy.event.handle };
                 if !handle.is_null() {
                     let sync = KeEvent::from_usermode_handle(handle)?;
@@ -2272,7 +2274,7 @@ impl Adapter {
                     }
                 }
 
-                if res_busy.wait {
+                if wait {
                     trace!("{}: START WAIT for id {:?} {:?}", function!(), alloc.id(), alloc);
                     alloc.wait();
                     trace!("{}: END WAIT for id {:?} {:?}", function!(), alloc.id(), alloc);
@@ -2280,7 +2282,7 @@ impl Adapter {
 
                 res_busy.is_busy = alloc.is_busy();
 
-                trace!("{}: <exit> res busy (wait {}) for allocation {:?}: {}", function!(), res_busy.wait, alloc, alloc.is_busy());
+                trace!("{}: <exit> res busy (wait {}) for allocation {:?}: {}", function!(), wait, alloc, alloc.is_busy());
 
                 Ok(())
             },
@@ -3014,7 +3016,13 @@ impl Adapter {
                     return Err(NtStatus(STATUS::INVALID_PARAMETER));
                 };
 
-                let mut v = Vec::<u8, _>::try_with_capacity_in(size_of::<gpu::CmdSubmit3D>() + data.len(), AlignedAlloc::<PAGE_SIZE>)?;
+                let size = size_of::<gpu::CmdSubmit3D>() + data.len();
+                if size > PAGE_SIZE {
+                    error!("{}: the command does not fit in a page: {}", function!(), size);
+                    return Err(NtStatus(STATUS::INVALID_PARAMETER));
+                }
+
+                let mut v = Vec::<u8, _>::try_with_capacity_in(size, AlignedAlloc::<PAGE_SIZE>)?;
                 v.resize(size_of::<gpu::CmdSubmit3D>(), 0);
                 v.extend_from_slice(data);
 

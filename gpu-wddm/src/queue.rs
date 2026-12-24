@@ -2057,7 +2057,12 @@ impl GpuChannel {
     }
 
     pub fn resource_map_blob(&self, ctx_id: NonZero<u32>, res_id: NonZero<u32>, size: u64) -> Result<(offset_allocator::Allocation, u64, u32), NtStatus> {
-        let pages = (size / (PAGE_SIZE as u64)) as u32;
+        // The size comes from user mode. The host maps all of it, and the range next to it may be another process's.
+        if size == 0 || !size.is_multiple_of(PAGE_SIZE as u64) {
+            error!("{}: cannot map blob {} of {} bytes", function!(), res_id.get(), size);
+            return Err(NtStatus(STATUS::INVALID_PARAMETER));
+        }
+        let pages = u32::try_from(size / (PAGE_SIZE as u64)).map_err(|_| STATUS::NO_MEMORY)?;
 
         let offset = self.data.offset_allocator.lock().allocate(pages).ok_or(STATUS::NO_MEMORY)?;
         let bar_offset = (offset.offset as u64) * (PAGE_SIZE as u64);
