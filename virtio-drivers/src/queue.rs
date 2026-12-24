@@ -605,6 +605,20 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         unsafe {
             self.recycle_descriptors(index, inputs, outputs);
         }
+        self.advance_used();
+
+        Ok(len)
+    }
+
+    /// Skips the next used element if there is one, for when its token belongs to no buffers that
+    /// were added.
+    pub fn skip_used(&mut self) {
+        if self.can_pop() {
+            self.advance_used();
+        }
+    }
+
+    fn advance_used(&mut self) {
         self.last_used_idx = self.last_used_idx.wrapping_add(1);
 
         if self.event_idx {
@@ -616,8 +630,6 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
                     .store(self.last_used_idx, Ordering::Release);
             }
         }
-
-        Ok(len)
     }
 }
 

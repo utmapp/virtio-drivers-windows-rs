@@ -951,7 +951,11 @@ impl<const Q: u16, const SIZE: usize, const IN: usize, const OUT: usize> Queue<Q
             return Ok(None);
         };
 
-        let i = self.buffers.indices[token as usize].ok_or(STATUS::INVALID_DEVICE_STATE)?;
+        let Some(i) = self.buffers.indices.get(token as usize).copied().flatten() else {
+            error!("{}: the device used descriptor {}, which is not in use", function!(), token);
+            self.queue.skip_used();
+            return Err(NtStatus(STATUS::INVALID_DEVICE_STATE));
+        };
 
         let input = self.buffers.inputs[i].as_ref().ok_or(STATUS::INVALID_DEVICE_STATE)?.as_ref();
         let output = self.buffers.outputs[i].as_mut().ok_or(STATUS::INVALID_DEVICE_STATE)?.as_mut();
