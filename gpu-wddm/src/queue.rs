@@ -2202,7 +2202,17 @@ impl GpuChannel {
             resource_id: id.get(),
             _padding: 0,
         };
-        self.control.request_async::<_, gpu::CtrlHeader>(cmd, Callback::FreeBacking(pages))
+        let request = MaybeInlineBuffer::try_from_value(cmd).and_then(|input|
+            Ok((input, MaybeInlineBuffer::try_new_zeroed::<gpu::CtrlHeader>()?))
+        );
+        match request {
+            Ok((input, output)) => self.control.request_async_buf(input, output, Callback::FreeBacking(pages)),
+            Err(e) => {
+                // The host still has the pages, so they cannot be used for anything else
+                core::mem::forget(pages);
+                Err(e.into())
+            },
+        }
     }
 
     pub fn resource_unref(&self, id: NonZero<u32>) -> Result<(), NtStatus> {
