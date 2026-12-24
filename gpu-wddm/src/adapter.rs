@@ -2522,10 +2522,6 @@ impl Adapter {
 
     // TODO: there's a lot of duplication between different submit methods
     pub fn submit_command(&self, submit_command: &DXGKARG_SUBMITCOMMAND) -> Result<(), NtStatus> {
-        if submit_command.pDmaBufferPrivateData.is_null() {
-            error!("{}: no dma private data", function!());
-            return Ok(());
-        }
         let state = check_state!(self)?;
         let chan = &state.queue_handler.chan;
         let fence = submit_command.SubmissionFenceId;
@@ -2566,7 +2562,7 @@ impl Adapter {
 
         // Paging buffers are special because there could be multiple commands written into the same buffer
         // I don't see a good (and safe) way of avoiding this monstrosity (yet)
-        if submit_command.DmaBufferPrivateDataSize == 0
+        if submit_command.pDmaBufferPrivateData.is_null() || submit_command.DmaBufferPrivateDataSize == 0
                 || (submit_command.DmaBufferPrivateDataSubmissionStartOffset == submit_command.DmaBufferPrivateDataSubmissionEndOffset && !submit_command.Flags.Paging())
                 || (submit_command.DmaBufferSubmissionStartOffset == submit_command.DmaBufferSubmissionEndOffset && submit_command.Flags.Paging())
         {
@@ -2620,7 +2616,7 @@ impl Adapter {
         // TODO: maybe use DmaBufferSubmissionStartOffset..DmaBufferSubmissionEndOffset for partial submits?
         // Something along the lines of "iterate over each command, if in range - add to batch else break"
 
-        if commands.len() <= 1 {
+        let submitted = if commands.len() <= 1 {
             let cmd = commands.get(0).and_then(|c| Some(c.clone())).unwrap_or(Command::nop());
             //if let Some(mut dma) = cmd.dma() {
             //    let phys_mm = unsafe { MmGetPhysicalAddress(dma.as_mut().as_mut_ptr() as _).QuadPart as u64 };
@@ -2635,12 +2631,15 @@ impl Adapter {
                 None
             };
 
-            chan.submit_command(engine, fence, &cmd, alloc_batch)?;
+            chan.submit_command(engine, fence, &cmd, alloc_batch)
         } else {
-            chan.submit_command_batch(engine, fence, &commands, AllocationsBatch::new(allocations, written))?;
-        }
+            chan.submit_command_batch(engine, fence, &commands, AllocationsBatch::new(allocations, written))
+        };
 
-        Ok(())
+        submitted.or_else(|e| {
+            error!("{}: submission {} failed ({:?}); submitting a nop", function!(), fence, e);
+            chan.submit_command(engine, fence, &Command::nop(), None)
+        })
     }
 
     pub fn submit_command_virtual(&self, submit_command: &DXGKARG_SUBMITCOMMANDVIRTUAL) -> Result<(), NtStatus> {

@@ -749,9 +749,8 @@ impl<const IN: usize, const OUT: usize> QueueChannel<IN, OUT> {
         Ok(rsp)
     }
 
-    pub fn request_async_dma<Rsp: FromBytes + IntoBytes + KnownLayout>(&self, dma: NonNull<[u8]>, engine: Engine, fence: u32, allocations: Option<AllocationsBatch>) -> Result<(), NtStatus> {
+    pub fn request_async_dma(&self, dma: NonNull<[u8]>, output: MaybeInlineBuffer<OUT>, engine: Engine, fence: u32, allocations: Option<AllocationsBatch>) -> Result<(), NtStatus> {
         let input = MaybeInlineBuffer::Dma { data: dma };
-        let output = MaybeInlineBuffer::try_new_zeroed::<Rsp>()?;
 
         let callback = if let Some(allocations) = allocations {
             Callback::DmaCompletedWithAllocations(engine, fence, allocations)
@@ -763,9 +762,8 @@ impl<const IN: usize, const OUT: usize> QueueChannel<IN, OUT> {
     }
 
     // Each command wakes the queue handler as it is queued (QueueChannel::push)
-    pub fn request_async_dma_batched<Rsp: FromBytes + IntoBytes + KnownLayout>(&self, dma: NonNull<[u8]>, engine: Engine, fence: u32, allocations: Arc<AllocationsBatch>) -> Result<(), NtStatus> {
+    pub fn request_async_dma_batched(&self, dma: NonNull<[u8]>, output: MaybeInlineBuffer<OUT>, engine: Engine, fence: u32, allocations: Arc<AllocationsBatch>) -> Result<(), NtStatus> {
         let input = MaybeInlineBuffer::Dma { data: dma };
-        let output = MaybeInlineBuffer::try_new_zeroed::<Rsp>()?;
         let callback = Callback::DmaCompletedBatched(engine, fence, allocations);
 
         self.push(Buffer { input, output, callback });
@@ -2290,9 +2288,8 @@ impl GpuChannel {
 
     pub fn submit_command(&self, engine: Engine, fence: u32, cmd: &Command, allocations: Option<AllocationsBatch>) -> Result<(), NtStatus> {
         //warn!("{}: engine: {:?} fence: {}, timestamp {:?}", function!(), engine, fence, ke_query_performance_counter());
-        self.data.engines[engine.node_ordinal() as usize].submit(fence);
-
         if cmd.id == CommandId::Nop {
+            self.data.engines[engine.node_ordinal() as usize].submit(fence);
             self.data.store_dma_completed(engine, fence);
             self.kick();
 
@@ -2310,7 +2307,11 @@ impl GpuChannel {
         //} else {
         //    self.control.request_async_dma::<gpu::CtrlHeader>(dma, fence, allocations)
         //}
-        self.control.request_async_dma::<gpu::CtrlHeader>(dma, engine, fence, allocations)
+        let output = MaybeInlineBuffer::try_new_zeroed::<gpu::CtrlHeader>()?;
+
+        // Nothing fails from here on: a fence that is counted as submitted has to complete, and only once
+        self.data.engines[engine.node_ordinal() as usize].submit(fence);
+        self.control.request_async_dma(dma, output, engine, fence, allocations)
     }
 
     pub fn submit_command_batch(&self, engine: Engine, fence: u32, cmds: &[Command], allocations: AllocationsBatch) -> Result<(), NtStatus> {
@@ -2318,10 +2319,18 @@ impl GpuChannel {
 
         assert!(cmds.len() > 1);
 
+        let mut outputs = SmallVec::<[_; 8]>::new();
+        outputs.try_reserve(cmds.len()).map_err(|_| STATUS::NO_MEMORY)?;
+        for _ in cmds {
+            outputs.push(MaybeInlineBuffer::try_new_zeroed::<gpu::CtrlHeader>()?);
+        }
+
+        let allocations = Arc::try_new(allocations)?;
+
+        // Nothing fails from here on: a fence that is counted as submitted has to complete, and only once
         self.data.engines[engine.node_ordinal() as usize].submit(fence);
 
-        let allocations = Arc::new(allocations);
-        for (i, cmd) in cmds.iter().enumerate() {
+        for (cmd, output) in cmds.iter().zip(outputs) {
             assert!(cmd.id != CommandId::Nop);
             let dma = cmd.dma().unwrap();
             debug!("{}: Sending async dma command batch ({}): {:?}", function!(), Arc::strong_count(&allocations), cmd);
@@ -2330,7 +2339,7 @@ impl GpuChannel {
             //} else {
             //    self.control.request_async_dma_batched::<gpu::CtrlHeader>(dma, fence, allocations.clone())?;
             //}
-            self.control.request_async_dma_batched::<gpu::CtrlHeader>(dma, engine, fence, allocations.clone())?;
+            self.control.request_async_dma_batched(dma, output, engine, fence, allocations.clone())?;
         }
         self.control.get_queue_event().set();
 
