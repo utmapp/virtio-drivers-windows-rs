@@ -1127,7 +1127,12 @@ impl<const Q: u16, const SIZE: usize, const IN: usize, const OUT: usize> Queue<Q
             },
 
             Callback::FreeOffset(offset) => {
-                chan.data.offset_allocator.lock().free(offset);
+                if done {
+                    chan.data.offset_allocator.lock().free(offset);
+                } else {
+                    // The blob may still be mapped there. Never use the range again.
+                    error!("{}: a blob stays mapped, leaking its range {:?}", function!(), offset);
+                }
                 self.mark_free(i);
             },
 
@@ -2066,12 +2071,15 @@ impl GpuChannel {
             offset: bar_offset,
         };
 
-        let map_info = self.control.request_blocking::<_, gpu::RespMapInfo>(cmd, self)?;
-        map_virtio_error!(map_info.header.check_type(gpu::Command::OK_MAP_INFO)).inspect_err(|_|
-            warn!("{}: failed to map blob {}", function!(), res_id.get())
-        )?;
+        let map_info = self.control.request_blocking::<_, gpu::RespMapInfo>(cmd, self).and_then(|map_info| {
+            map_virtio_error!(map_info.header.check_type(gpu::Command::OK_MAP_INFO))?;
+            Ok(map_info.map_info)
+        }).inspect_err(|_| {
+            warn!("{}: failed to map blob {}", function!(), res_id.get());
+            self.data.offset_allocator.lock().free(offset);
+        })?;
 
-        Ok((offset, bar_offset, map_info.map_info))
+        Ok((offset, bar_offset, map_info))
     }
 
     pub fn resource_unmap_blob(&self, id: NonZero<u32>, offset: offset_allocator::Allocation) -> Result<(), NtStatus> {
