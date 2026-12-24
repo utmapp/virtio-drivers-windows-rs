@@ -2305,6 +2305,11 @@ impl Adapter {
                     alloc.unmap_blob(&state.queue_handler.chan, false)?;
                 } else {
                     let ptr = alloc.map_blob(&device)?;
+                    if alloc.is_destroyed() {
+                        // Destroyed on another thread, which found no mapping yet to undo
+                        let _ = alloc.unmap_blob(&state.queue_handler.chan, true);
+                        return Err(NtStatus(STATUS::INVALID_HANDLE));
+                    }
                     blob_map.ptr.ptr = Some(ptr);
                 }
 
@@ -3238,13 +3243,6 @@ impl Adapter {
 
         //warn!("Destroying allocation: {:?}", alloc);
 
-        if alloc.is_mapped() {
-            debug!("{}: unmapping blob: {:?}", function!(), alloc);
-            let _ = alloc.unmap_blob(chan, true).inspect_err(|e|
-                error!("failed to unmap blob resource {}: {:?}", id, e)
-            );
-        }
-
         let _ = chan.resource_unref(id).inspect_err(|e|
             error!("failed to unref resource {}: {:?}", id, e)
         );
@@ -3253,18 +3251,28 @@ impl Adapter {
     pub fn destroy_allocation(chan: &GpuChannel, alloc: Arc<Allocation>) {
         debug!("{}: destroying allocation: {:?} (strong: {}, weak: {})", function!(), alloc, Arc::strong_count(&alloc), Arc::weak_count(&alloc));
 
-        let n = alloc.attached_devices_count();
-        if let Some(alloc) = Arc::into_inner(alloc) {
-            if n > 0 {
-                warn!("{}: allocation dropped (attached devices: {}): {:?}", function!(), alloc.attached_devices_count(), alloc);
-            } else {
-                trace!("{}: allocation dropped (attached devices: {}): {:?}", function!(), alloc.attached_devices_count(), alloc);
+        alloc.set_destroyed();
+        if alloc.is_mapped() {
+            debug!("{}: unmapping blob: {:?}", function!(), alloc);
+            match alloc.unmap_blob(chan, true) {
+                // Another thread is still mapping it, and undoes that when it is done
+                Ok(()) | Err(NtStatus(STATUS::DEVICE_BUSY)) => {},
+                Err(e) => error!("failed to unmap blob resource {:?}: {:?}", alloc.id(), e),
             }
-            Self::destroy_allocation_inner(chan, &alloc)
-        } else {
-            error!("{}: allocation is still in use (attached devices: {})", function!(), n);
-            // Memory leak is safe
-            //Self::destroy_allocation_inner(chan, &alloc)
+        }
+
+        let n = alloc.attached_devices_count();
+        match Arc::try_unwrap(alloc) {
+            Ok(alloc) => {
+                if n > 0 {
+                    warn!("{}: allocation dropped (attached devices: {}): {:?}", function!(), alloc.attached_devices_count(), alloc);
+                } else {
+                    trace!("{}: allocation dropped (attached devices: {}): {:?}", function!(), alloc.attached_devices_count(), alloc);
+                }
+                Self::destroy_allocation_inner(chan, &alloc)
+            },
+            // A flip that is still queued refers to it, or a present that is just completing
+            Err(alloc) => chan.destroy_when_unused(alloc),
         }
     }
 

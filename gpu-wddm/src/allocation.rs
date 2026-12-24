@@ -613,6 +613,7 @@ impl fmt::Debug for DeviceSpecificAllocation {
 const ALLOCATION_FLAG_CREATED: u32 = 1u32 << 0;
 const ALLOCATION_FLAG_MAPPED:  u32 = 1u32 << 1;
 const ALLOCATION_FLAG_DIRTY:   u32 = 1u32 << 2;
+const ALLOCATION_FLAG_DESTROYED: u32 = 1u32 << 3;
 
 #[repr(C)]
 #[derive(Tagged, Debug)]
@@ -793,6 +794,15 @@ impl Allocation {
         Some((start, self.size()))
     }
 
+    /// Whether dxgkrnl has destroyed the allocation, which an escape on another thread may still use.
+    pub fn is_destroyed(&self) -> bool {
+        (self.flags.load(Ordering::SeqCst) & ALLOCATION_FLAG_DESTROYED) != 0
+    }
+
+    pub fn set_destroyed(&self) {
+        self.flags.fetch_or(ALLOCATION_FLAG_DESTROYED, Ordering::SeqCst);
+    }
+
     pub fn map_blob(&self, device: &Device) -> Result<NonNull<u8>, NtStatus> {
         match (&self.resource, &self.mapping) {
             (VirtioResource::_3D {..}, ResourceMapping::_3D {..}) => {
@@ -893,8 +903,8 @@ impl Allocation {
                 map.take()
             },
         }) else {
-            warn!("{}: blob is being mapped, nothing to unmap: {:?}", function!(), self);
-            return Err(NtStatus(STATUS::INVALID_PARAMETER));
+            debug!("{}: blob is being mapped, nothing to unmap: {:?}", function!(), self);
+            return Err(NtStatus(STATUS::DEVICE_BUSY));
         };
 
         // Apparently, freeing blob mapping for a dying process can deadlock Windows.

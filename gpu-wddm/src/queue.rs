@@ -1508,6 +1508,10 @@ struct GpuData {
 
     /// Takes the display info that the host is asked for after a display event
     display: SpinMutex<Weak<HostDisplay>>,
+
+    /// Allocations dxgkrnl has destroyed while the driver still used them. The queue handler destroys their
+    /// resources once it has the last reference.
+    destroyed: SpinMutex<Vec<Arc<Allocation>>>,
 }
 
 impl GpuData {
@@ -1537,6 +1541,7 @@ impl GpuData {
             }),
             fence_submissions: SpinMutex::new(SmallVec::new()),
             display: SpinMutex::new(Weak::new()),
+            destroyed: SpinMutex::new(Vec::new()),
         }? NtStatus)
     }
 
@@ -1803,6 +1808,31 @@ impl GpuChannel {
 
     pub fn flips_pending(&self, scanout: u32) -> bool {
         self.data.flips_pending(scanout)
+    }
+
+    /// Leaves a destroyed allocation that is still in use to the queue handler.
+    pub fn destroy_when_unused(&self, alloc: Arc<Allocation>) {
+        self.data.destroyed.lock().push(alloc);
+        // Its last user may have let go of it meanwhile
+        self.kick();
+    }
+
+    /// Wakes the queue handler for them: not every user that lets go of an allocation does.
+    pub fn kick_destroyed(&self) {
+        if !self.data.destroyed.lock().is_empty() {
+            self.kick();
+        }
+    }
+
+    /// Destroys the resources of the destroyed allocations nothing uses any more.
+    fn destroy_unused(&self) {
+        let destroyed = take(&mut *self.data.destroyed.lock());
+        for alloc in destroyed {
+            match Arc::try_unwrap(alloc) {
+                Ok(alloc) => Adapter::destroy_allocation_inner(self, &alloc),
+                Err(alloc) => self.data.destroyed.lock().push(alloc),
+            }
+        }
     }
 
     pub fn new_header(&self, hdr_type: gpu::Command, fence: bool, context: Option<NonZero<u32>>, ring: Option<u8>) -> gpu::CtrlHeader {
@@ -2709,6 +2739,7 @@ impl QueueHandler {
                 self.cursor.handle_responses(&chan);
             }
 
+            chan.destroy_unused();
             chan.data.handle_fence_submissions();
             for node_ordinal in 0..Engine::TOTAL_COUNT {
                 let engine = Engine::try_from_node_ordinal(node_ordinal).unwrap();

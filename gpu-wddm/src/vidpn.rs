@@ -1280,6 +1280,8 @@ impl FlipTimerContext {
 
         if scanout_sent {
             self.chan.kick();
+        } else {
+            self.chan.kick_destroyed();
         }
     }
 }
