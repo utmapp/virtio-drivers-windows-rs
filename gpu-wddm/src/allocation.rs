@@ -724,8 +724,20 @@ impl Allocation {
     //    self.created.store(true, Ordering::SeqCst);
     //}
 
+    /// Signals the event once, when nothing uses the allocation any more, which can be now. The event does not follow
+    /// later uses. Takes over the reference to it.
     pub fn attach_sync_file(&self, event: NonNull<KeEvent>) {
-        self.sync.write().push(event);
+        // Held, so that mark_free signals the event after this or has already made the allocation idle
+        let mut sync_files = self.sync.write();
+        unsafe {
+            if self.is_busy() {
+                event.as_ref().clear();
+                sync_files.push(event);
+            } else {
+                event.as_ref().set();
+                KeEvent::destroy(event);
+            }
+        }
     }
 
     pub fn is_busy(&self) -> bool {
@@ -744,9 +756,10 @@ impl Allocation {
 
     pub fn mark_busy(&self) {
         self.busy.1.fetch_add(1, Ordering::SeqCst);
-        self.busy.0.clear();
 
-        for sync in self.sync.read().deref() {
+        let sync_files = self.sync.read();
+        self.busy.0.clear();
+        for sync in sync_files.deref() {
             unsafe {
                 sync.as_ref().clear();
             }
@@ -757,8 +770,12 @@ impl Allocation {
         let busy_count = self.busy.1.fetch_sub(1, Ordering::SeqCst);
         assert!(busy_count > 0);
         if busy_count == 1 {
-            self.busy.0.set();
             let mut sync_files = self.sync.write();
+            // Whoever uses the allocation again since then signals them
+            if self.is_busy() {
+                return;
+            }
+            self.busy.0.set();
             for sync in sync_files.deref() {
                 unsafe {
                     sync.as_ref().set();
@@ -1283,6 +1300,12 @@ impl Allocation {
 impl Drop for Allocation {
     fn drop(&mut self) {
         self.tag = 0;
+        for sync in self.sync.get_mut().drain(..) {
+            unsafe {
+                sync.as_ref().set();
+                KeEvent::destroy(sync);
+            }
+        }
     }
 }
 

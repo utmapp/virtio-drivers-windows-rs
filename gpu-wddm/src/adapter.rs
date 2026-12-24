@@ -2276,12 +2276,6 @@ impl Adapter {
                 if !handle.is_null() {
                     let sync = KeEvent::from_usermode_handle(handle)?;
                     alloc.attach_sync_file(sync);
-
-                    if alloc.is_busy() {
-                        unsafe { sync.as_ref().clear(); }
-                    } else {
-                        unsafe { sync.as_ref().set(); }
-                    }
                 }
 
                 if wait {
